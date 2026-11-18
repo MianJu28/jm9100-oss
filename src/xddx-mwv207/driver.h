@@ -61,6 +61,7 @@ typedef enum {
     OPTION_VARIABLE_REFRESH,
     OPTION_USE_GAMMA_LUT,
     OPTION_ASYNC_FLIP_SECONDARIES,
+    OPTION_OVERLAY_ENABLE,
 } modesettingOpts;
 
 typedef struct
@@ -156,6 +157,7 @@ typedef struct _modesettingRec {
     unsigned overlay_set_fails;     /* 连续失败计数, 超过阈值就彻底停用 */
     unsigned overlay_busy;          /* 上一帧还占着提交槽而让路的次数(正常背压) */
     Bool overlay_disabled;
+    Bool overlay_enable;      /* OverlayEnable: 关掉零拷贝 overlay 通路做 A/B */
 
     /* shadow API */
     struct {

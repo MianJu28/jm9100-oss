@@ -389,6 +389,11 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
 
     if (ms->overlay_disabled)
         return FALSE;
+
+    if (!ms->overlay_enable) {
+        OVERLAY_REASON(15, "zero-copy overlay is disabled by the OverlayEnable option");
+        return FALSE;
+    }
     if (!crtc || !window || !pixmap || !scrn->vtSema || !ms->drmmode.glamor) {
         OVERLAY_REASON(0, "no crtc/window/pixmap, VT switched away or no glamor");
         return FALSE;

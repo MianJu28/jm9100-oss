@@ -146,6 +146,7 @@ static const OptionInfoRec Options[] = {
     {OPTION_VARIABLE_REFRESH, "VariableRefresh", OPTV_BOOLEAN, {0}, FALSE},
     {OPTION_USE_GAMMA_LUT, "UseGammaLUT", OPTV_BOOLEAN, {0}, FALSE},
     {OPTION_ASYNC_FLIP_SECONDARIES, "AsyncFlipSecondaries", OPTV_BOOLEAN, {0}, FALSE},
+    {OPTION_OVERLAY_ENABLE, "OverlayEnable", OPTV_BOOLEAN, {0}, TRUE},
     {-1, NULL, OPTV_NONE, {0}, FALSE}
 };
 
@@ -1349,6 +1350,12 @@ PreInit(ScrnInfoPtr pScrn, int flags)
                    "fall back to the blocking SetPlane path\n");
         ms->atomic_cap = FALSE;
     }
+
+    /* A/B knob: OverlayEnable=off refuses the zero-copy overlay path so the
+     * same binary can be compared against the copy path without rebuilding.
+     */
+    ms->overlay_enable =
+        xf86ReturnOptValBool(ms->drmmode.Options, OPTION_OVERLAY_ENABLE, TRUE);
 
     /*
      * If the driver can do gamma correction, it should call xf86SetGamma() here.

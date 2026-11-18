@@ -1149,3 +1149,69 @@ GLX vsync 决定（`vblank_mode=0` / `__GL_SYNC_TO_VBLANK=0` 均无效）。
 **顺带确认**：`tests/present-xcb` 跑的时候 debugfs 里 `plane[35]` 是 `crtc=(null) fb=0`，
 即它走的是 page flip（`flip=398 copy=2`），不是 overlay —— 它不能用来验证 overlay 路径，
 但可以证明"不用 overlay 也是 200 FPS"，佐证限速点与 overlay 无关。
+
+#### 11.13 A/B 实测：当前 overlay 零拷贝通路比拷贝路径慢一个数量级
+
+上一节的 11.12 把差距归到 present 同步上，方向是对的，但当时的结论口径错了。
+本轮加了一个 `Option "OverlayEnable"`（默认 true，关掉即拒绝 overlay 通路、退回拷贝），
+用**同一个 X server 二进制**做 A/B，得到了推翻既有认知的结果。
+
+**A/B 对照（同一台机器、1920×1080@100Hz、glmark2 windowed 800×600）**
+
+| 路径 | glmark2 `build` | 客户端自报 | 实际上屏（CRTC MSC） |
+|---|---|---|---|
+| overlay 零拷贝 **开**（默认） | **190–209 FPS** | 190–209 | 100 fps |
+| overlay 零拷贝 **关**（拷贝路径） | **1864–1942 FPS** | 1864–1942 | 100 fps |
+| 离屏（无 present） | 5127–5228 FPS | — | — |
+
+**关键点：实际上屏率两者都是 100 fps（面板 100 Hz），MSC 恒定 100/s。**
+用 `drmCrtcGetSequence()` 直接量 CRTC 的 MSC 增量（新写的 `/tmp/dispfps.c`）：
+
+```
+无客户端:           3.000 s  MSC 增 300  => 100.0 fps
+glmark2 (overlay ON):  3.007 s  MSC 增 300  =>  99.8 fps
+glmark2 (overlay OFF): 3.000 s  MSC 增 300  => 100.0 fps
+```
+
+所以"上屏帧率"由面板决定，两条路径都到顶。差别在**客户端能跑多快**：
+overlay 路把客户端钉在 2× 刷新率（200 FPS），拷贝路能跑到 1900 FPS（12× 刷新率）——
+因为拷贝路不占 KMS 提交槽、不必每帧等 flip 回执。
+
+**为什么会这样（机制）**
+
+overlay 每次 present 都要 `drmModeAtomicCommit(NONBLOCK)` 换一次 WIN0 平面的 framebuffer，
+而一个 CRTC 每个 vblank 只能容纳一次成功的 atomic 提交（`drm_atomic_helper_setup_commit()`
+里 `old_crtc_state->commit && !try_wait_for_completion(&...->flip_done)` → `-EBUSY`）。
+即使 KMD 已经补了 `no_vblank`/`fake_vblank` 让 `flip_done` 立刻完成，X server 的 present
+调度仍会按 `exec_msc` 排队，实测每个 Complete 事件间隔交替为 ~10ms 与 ~0.16ms
+（`/tmp/nosync.c` 输出），平均 5ms = 半个刷新周期。
+
+拷贝路径则完全是 CPU 侧操作：把客户端 pixmap 拷进 screen pixmap，不产生任何 KMS 提交
+（`strace` 确认 `MODE_ATOMIC`/`PAGE_FLIP`/`SETPLANE`/`ADDFB2` 全为 **0** 次），
+所以不受 vblank 约束。800×600 的 memcpy 成本约 0.5 ms，于是能到 1900 FPS。
+
+**这个结果意味着什么**
+
+- 对**稳态画面内容**：overlay 确实省掉了每帧 memcpy —— Xorg CPU 占用 overlay ON 27 ticks/3s
+  vs OFF 19 ticks/3s。注意这里 ON 反而更高，因为 overlay 路每帧都要走 atomic 提交 +
+  RmFB/ADDFB2，开销超过了 800×600 的 memcpy。
+- 对**吞吐上限**：overlay 路把它锁在 2× 刷新率，拷贝路是 12× 刷新率。
+- 对**实际观感**：两者上屏都是 100 fps，肉眼无差别。
+
+**结论与取舍**
+
+在当前 KMD + X server 的组合下，overlay 零拷贝通路**不适合作为默认路径**：
+它牺牲了 10 倍的客户端吞吐，换来的只是省掉一次 0.5 ms 的 memcpy，而这个节省又在
+atomic 提交的开销里还回去了。它的价值在**大尺寸窗口**（memcpy 成本和尺寸成正比，
+1920×1080 时约 2–3 ms）和**低端 SoC 的 CPU 带宽**场景，那些情况下省掉拷贝才有意义。
+
+因此保留 `Option "OverlayEnable"`（默认 `true`，可用 xorg.conf.d 一键切成拷贝路径），
+让使用方按场景选择，而不是把一条在某些场景下更慢的路径硬编码为唯一通路。
+
+**测量方法上的两个坑（都踩过，务必记住）**
+
+1. `strace -p Xorg` 会显著拖慢 X server（实测把 glmark2 从 1900 FPS 压到 182 FPS），
+   **任何性能测量期间都不能挂 strace**。要看 ioctl 频率用 `-c` 短采样，且不与性能数据同时采。
+2. `glmark2` 的数字对窗口遮挡极其敏感：窗口被别的窗口盖住时 overlay 拒绝生效（走拷贝），
+   数字会突然从 200 跳到 1900。判断"overlay 是否生效"必须看 debugfs 的 plane 段，
+   不能看 FPS。
