@@ -587,12 +587,28 @@ sudo grep -cE "overlay: failed to point|disabling the zero-copy path" /var/log/X
   Xorg 日志 `(EE)` = 0、`glxinfo -B` 仍是 `JingjiaMicro (0x731)` /
   `MWV207 (0x9100)` / `24.1.2`。
 
-**测量指标变更（重要）**：`present-bench` 的 ms/frame 对 overlay 路径已失效。
-overlay 提交要等扫描完成，DRI3 双缓冲会把吞吐锁死在刷新率上（实测稳定
-`10.000 ms/frame`，swap-only 也是 10.000），而 managed 拷贝路径关掉 vsync
-能到 `0.309 ms/frame`。因此**不能再用 present-bench 的 ms/frame 判断 overlay
-收益**，要看 `debugfs` 里平面是否挂上、熔断计数是否为 0，以及 `present-xcb`
-的完成事件统计。
+**测量指标全面失效（重要，务必先看这段再引用任何性能数字）**：
+
+本机面板当前跑在 **100.00 Hz**（`xrandr` 显示 `1920x1080 100.00*`）。overlay
+一旦命中，提交就要等扫描完成，于是所有客户端都被锁在这个刷新率上：
+
+| 客户端 | overlay 生效前 | overlay 生效后 |
+|---|---|---|
+| `glmark2 -b build` | 2068 FPS | **100 FPS**（= 刷新率） |
+| `glxgears` | 数千 FPS | **100.4 FPS** |
+| `glxgears` + `vblank_mode=0` | — | **100.5 FPS**（一样，说明不是客户端 vsync 造成的） |
+| `present-bench 800x600` | 0.31 ms/帧 | **10.000 ms/帧** |
+| `present-xcb 700x500` | — | 10.082 ms/帧 |
+
+结论：**overlay 生效后 FPS 反而"大幅下降"**，但这不是变慢，而是以前那个
+2000+ FPS 根本没有同步到扫描输出（画了看不见的帧）。零拷贝的收益是省掉了
+整帧拷贝与合成，不是提高 swap 频率上限。
+
+因此 `present-bench` / `glmark2` / `glxgears` 的 ms 与 FPS **都不能用来判断
+overlay 是否生效，也不能用来量化收益**。唯一可靠判据是 `debugfs` 里平面是否
+挂上 CRTC 且持有非零 framebuffer（`tools/verify-overlay-present.sh` 第 4 项
+已按此实现）。历史上就是因为拿 ms/frame 当判据，误判过两次（一次假 PASS，
+一次以为 overlay 没生效）。
 
 服务端 CPU 也测不出来：`USER_HZ=100`（1 tick = 10 ms），1500 帧量级只能得到
 12–13 ticks 的噪声差；且目标机**没有 `perf`**。
