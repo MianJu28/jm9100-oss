@@ -1090,3 +1090,62 @@ static void mwv207_plane_cleanup_fb(struct drm_plane *plane,
 
 注：唯一的 `(EE)` 是 `open /dev/fb0: No such file or directory`，与 overlay 无关
 （这台机器没有 `/dev/fb0`，fbdev 走 DRM 客户端）。
+
+#### 11.12 与厂商栈的性能差距：差距全在 present 路径，且被钉在 2× 刷新率
+
+用户要求量化与厂商栈（`glmark2 -b build` 5982 FPS）的差距。结论如下，**其中包含一次
+失败尝试，一并记录以免重犯**。
+
+**差距的位置是明确的**
+
+| 路径 | 800×600 build | 说明 |
+|---|---|---|
+| 离屏（`--off-screen`，不产生 present） | **5127 FPS**（0.195 ms） | 纯 GL 吞吐 |
+| 窗口态（overlay 零拷贝生效） | 202 FPS（4.967 ms） | 2× 刷新率 |
+| 窗口态（遮挡后走拷贝路径） | 100 FPS（10.0 ms） | 1× 刷新率 |
+
+离屏 5127 FPS 已达厂商 5982 FPS 的 **86%**，说明渲染吞吐/UMD/KMD 都不落后，
+差距几乎全部落在 present 路径的同步上。
+
+**关键规律：FPS 恒为 2.0× 面板刷新率**
+
+| 面板 | 实测 FPS | 倍数 |
+|---|---|---|
+| 100.00 Hz | 200.0 | 2.00 |
+| 60.00 Hz | 120.0 | 2.00 |
+| 50.00 Hz | 100.0 | 2.00 |
+
+并且**与窗口尺寸无关**：160×120 / 400×300 / 800×600 / 1600×900 全部是 5.000 ms（100 Hz 下）。
+⇒ 既不是填充率、也不是带宽限制；每帧固定消耗**半个 vblank 周期**。
+
+**也不是服务端吞吐上限**：三个客户端并发 present，总吞吐 **459.8 FPS**（142.4 + 200.0 +
+117.4），远高于单客户端的 200 FPS ⇒ 服务端还有余量，是单客户端的**往返延迟**被卡住。
+
+**失败的尝试：OverlayNoVsync（让 DDX 回执不等 vblank）**
+
+思路：`present.c` 提交成功后用 `mwx_queue_vblank(crtc, MS_QUEUE_RELATIVE, 0, ...)` 把
+回执排到下一个 vblank，从随机相位起平均等半个帧周期 —— 正好是观察到的 5 ms。
+于是加了一个 `Option "OverlayNoVsync"`（默认 false），开启后直接
+`present_event_notify(event_id, 0, 0)` 立即回执。
+
+**实测无效**：开启后日志确认 `overlay: OverlayNoVsync is enabled`，但 400×300 仍是
+189–198 FPS、`glmark2 -b build` 仍 197 FPS；用不经过 GLX 的 `tests/present-xcb`
+（纯 XCB Present）同样是 `5.013 ms/frame (199.5 FPS)`。vblank 比例性也依旧
+（100 Hz→188.7、60 Hz→110.1、50 Hz→92.6，倍数 1.83–1.89）。
+
+⇒ **限速点不在"我们控制的那次 vblank 回执"上**。这个选项对性能没有贡献，已连同
+`/etc/X11/xorg.conf.d/99-overlay-novsync.conf` 一起回滚，源码 `git checkout` 复原，
+DDX 重新编译安装回 `1f021799de014a819c5cdfbc92db3c05`。
+
+**仍未定位的部分**
+
+3 个并发客户端能到 460 FPS，说明服务端有余量；单客户端每个 present 固定花掉半个
+vblank；且这个 5 ms 既不由 DDX 的回执时机决定（OverlayNoVsync 无效），也不由客户端
+GLX vsync 决定（`vblank_mode=0` / `__GL_SYNC_TO_VBLANK=0` 均无效）。
+排查方向应转向 X server 的 present 调度（`present_execute` 的 `exec_msc` 门槛、
+`present_flip_idle` 对 idle fence 的等待）或 DRM 侧 flip 完成回执的实际节奏，
+而不是 DDX 的 `mwx_queue_vblank()`。
+
+**顺带确认**：`tests/present-xcb` 跑的时候 debugfs 里 `plane[35]` 是 `crtc=(null) fb=0`，
+即它走的是 page flip（`flip=398 copy=2`），不是 overlay —— 它不能用来验证 overlay 路径，
+但可以证明"不用 overlay 也是 200 FPS"，佐证限速点与 overlay 无关。
