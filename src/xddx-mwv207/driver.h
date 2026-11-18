@@ -119,6 +119,12 @@ typedef struct _modesettingRec {
      */
     Bool atomic_modeset_capable;
     Bool atomic_modeset;
+    /*
+     * DRM_CLIENT_CAP_ATOMIC 是否真的开起来了。与 atomic_modeset 无关：
+     * 后者会启用整条 atomic modeset 路径（dpms/crtc 开关/connector 属性），
+     * 这里只要 cap 本身，够 overlay plane 用 atomic 属性提交即可。
+     */
+    Bool atomic_cap;
     Bool pending_modeset;
     /** @} */
 

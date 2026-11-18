@@ -325,6 +325,13 @@ int drmmode_crtc_flip(xf86CrtcPtr crtc, uint32_t fb_id, uint32_t flags, void *da
  * 把 pixmap 直接挂到该 CRTC 的 overlay plane（KMD 的 WIN0），
  * 位置由 x/y 指定（CRTC 坐标系）。返回 0 成功。
  */
+/*
+ * 打开 atomic cap 后重新读一遍 overlay plane 的属性 id（cap 未开时属性不可见，
+ * 认领阶段存下来的 prop_id 全是 0）。拿不到 FB_ID/CRTC_ID 就把该 CRTC 的
+ * overlay_plane_id 清 0。
+ */
+void drmmode_refresh_overlay_props(drmmode_ptr drmmode);
+
 int drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap, int x, int y);
 int drmmode_overlay_plane_disable(xf86CrtcPtr crtc);
 

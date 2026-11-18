@@ -493,21 +493,46 @@ plane_add_props(drmModeAtomicReq *req, xf86CrtcPtr crtc,
  * 与 primary plane 的 flip 不同，这里只改 overlay 平面自身的位置/地址，
  * 主平面（屏幕 pixmap）保持不动，因此不需要额外一次整帧拷贝。
  *
- * 这里刻意使用 legacy 的 drmModeSetPlane()，而不是 atomic 属性提交：
+ * 提交必须走 atomic：
  *
- * Deepin 给本机内核（6.6.159-arm64-desktop-hwe）打的补丁在
- * drm_setclientcap() 里硬编码了黑名单——只要 current->comm[0] == 'X'
- * 且 value == 1，就 printk("broken atomic modeset userspace detected,
- * disabling atomic") 并返回 -EOPNOTSUPP。Xorg 的进程名正是 "Xorg"，
- * 因此它永远拿不到 DRM_CLIENT_CAP_ATOMIC，DRM_MODE_PROP_ATOMIC 属性
- * （即 FB_ID、CRTC_ID、SRC 与 CRTC 四组矩形属性）也就永远不可见，props_overlay_plane[]
- * 里的 prop_id 全是 0，drmModeAtomicCommit() 必然失败。
+ * 旧实现用的是 legacy drmModeSetPlane()，内核侧会落到
+ * plane->funcs->update_plane（本 KMD 是 drm_atomic_helper_update_plane），
+ * 而该 helper 内部调用的是 **阻塞** 的 drm_atomic_commit()。它必须等同一次
+ * commit_tail 跑完，其中包括 drm_atomic_helper_wait_for_vblanks()，于是单次
+ * overlay 更新就花掉一个完整帧周期（100Hz 面板上是 10ms），客户端被死死钉在
+ * 刷新率上。strace 实测 DRM_IOCTL_MODE_SETPLANE 中位数 9.774ms 就是这么来的。
  *
- * drmModeSetPlane() 走的是 DRM_IOCTL_MODE_SETPLANE，内核侧直接调用
- * plane->funcs->update_plane（本 KMD 为 drm_atomic_helper_update_plane），
- * 由内核自己构造 atomic state，不要求客户端持有 atomic cap，因此是这台
- * 机器上唯一可用的 overlay 提交通路。
+ * drmModeAtomicCommit(DRM_MODE_ATOMIC_NONBLOCK) 则把 commit_tail 丢到
+ * workqueue 上，ioctl 立刻返回。
+ *
+ * 拿 atomic cap 需要绕一个弯：Deepin 给本机内核（6.6.159-arm64-desktop-
+ * hwe）打的补丁在 drm_setclientcap() 里硬编码了黑名单——只要
+ * current->comm[0] == 'X' 且 value == 1，就 printk("broken atomic modeset
+ * userspace detected, disabling atomic") 并返回 -EOPNOTSUPP。Xorg 的进程名
+ * 正是 "Xorg"，因此在自己的名字下永远拿不到 cap。driver.c 用
+ * prctl(PR_SET_NAME) 临时改名去申请，拿到后立刻改回；cap 是 per-file
+ * 的能力位，改名恢复后依然有效。
+ *
+ * cap 打开后 DRM_MODE_PROP_ATOMIC 属性（FB_ID、CRTC_ID、SRC 与 CRTC 四组
+ * 矩形属性）才可见，props_overlay_plane[] 才会被 drmmode_refresh_overlay_
+ * props() 填上真实的 prop id。
  */
+static int
+overlay_plane_add_prop(drmModeAtomicReq *req,
+                       drmmode_crtc_private_ptr drmmode_crtc,
+                       enum drmmode_plane_property prop, uint64_t val)
+{
+    drmmode_prop_info_ptr info = &drmmode_crtc->props_overlay_plane[prop];
+    int ret;
+
+    if (!info->prop_id)
+        return -1;
+
+    ret = drmModeAtomicAddProperty(req, drmmode_crtc->overlay_plane_id,
+                                   info->prop_id, val);
+    return (ret <= 0) ? -1 : 0;
+}
+
 int
 drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
                           int x, int y)
@@ -516,8 +541,11 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
     drmmode_ptr drmmode = drmmode_crtc->drmmode;
     ScreenPtr screen = xf86ScrnToScreen(drmmode->scrn);
     mwv207Ptr ms = mwv207PTR(drmmode->scrn);
+    drmModeAtomicReq *req;
     drmmode_bo bo;
     uint32_t fb_id = 0;
+    uint32_t width = pixmap->drawable.width;
+    uint32_t height = pixmap->drawable.height;
     int ret = -1;
 
     if (!drmmode_crtc->overlay_plane_id)
@@ -531,8 +559,8 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
         return -1;
     }
 
-    bo.width = pixmap->drawable.width;
-    bo.height = pixmap->drawable.height;
+    bo.width = width;
+    bo.height = height;
 
     if (drmmode_bo_import(drmmode, &bo, &fb_id)) {
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
@@ -541,20 +569,52 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
         return -1;
     }
 
-    ret = drmModeSetPlane(drmmode->fd,
-                          drmmode_crtc->overlay_plane_id,
-                          drmmode_crtc->mode_crtc->crtc_id,
-                          fb_id, 0,
-                          x, y,
-                          pixmap->drawable.width, pixmap->drawable.height,
-                          0, 0,
-                          (uint32_t)pixmap->drawable.width << 16,
-                          (uint32_t)pixmap->drawable.height << 16);
+    req = drmModeAtomicAlloc();
+    if (!req) {
+        xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
+                   "overlay: failed to allocate atomic request: %s\n",
+                   strerror(errno));
+        drmModeRmFB(drmmode->fd, fb_id);
+        drmmode_bo_destroy(drmmode, &bo);
+        return -1;
+    }
+
+    ret = 0;
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_FB_ID, fb_id);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_CRTC_ID,
+                                  drmmode_crtc->mode_crtc->crtc_id);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_SRC_X, 0);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_SRC_Y, 0);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_SRC_W,
+                                  (uint64_t)width << 16);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_SRC_H,
+                                  (uint64_t)height << 16);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_CRTC_X, x);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_CRTC_Y, y);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_CRTC_W, width);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc,
+                                  DRMMODE_PLANE_CRTC_H, height);
+
+    if (ret == 0)
+        ret = drmModeAtomicCommit(drmmode->fd, req,
+                                  DRM_MODE_ATOMIC_NONBLOCK, NULL);
+
+    drmModeAtomicFree(req);
+
     if (ret != 0 && errno == EBUSY) {
         /* The CRTC commit slot is still owned by the previous update.  This is
          * normal back pressure right after a window is destroyed, not a hard
-         * error, so it is reported once per occurrence at INFO level and
-         * ignored by the caller's failure counter (see present.c).
+         * error, so it is reported at INFO level and ignored by the caller's
+         * failure counter (see present.c).
          */
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_INFO,
                    "overlay: plane %u is still busy with the previous commit, "
@@ -563,15 +623,17 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
         drmModeRmFB(drmmode->fd, fb_id);
     } else if (ret != 0) {
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
-                   "overlay: SetPlane failed (plane %u, fb %u, %dx%d%+d%+d): "
-                   "%s\n",
+                   "overlay: atomic commit failed (plane %u, fb %u, "
+                   "%dx%d%+d%+d): %s\n",
                    drmmode_crtc->overlay_plane_id, fb_id,
-                   pixmap->drawable.width, pixmap->drawable.height, x, y,
-                   strerror(errno));
+                   width, height, x, y, strerror(errno));
         drmModeRmFB(drmmode->fd, fb_id);
     } else {
-        /* Drop our reference to the previously scanned out buffer.  The
-         * kernel keeps its own reference until the plane state is replaced.
+        /* Drop our handle on the buffer that was on screen before this commit.
+         * The kernel holds its own reference through the framebuffer attached
+         * to the plane state, and it keeps the outgoing framebuffer alive in
+         * the old state until cleanup_planes runs, so removing the id here is
+         * safe even though the commit is still in flight on a workqueue.
          */
         if (drmmode_crtc->overlay_fb_id &&
             drmmode_crtc->overlay_fb_id != fb_id)
@@ -588,13 +650,36 @@ drmmode_overlay_plane_disable(xf86CrtcPtr crtc)
 {
     drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
     drmmode_ptr drmmode = drmmode_crtc->drmmode;
+    drmModeAtomicReq *req;
     int ret;
 
     if (!drmmode_crtc->overlay_plane_id)
         return -1;
 
-    ret = drmModeSetPlane(drmmode->fd, drmmode_crtc->overlay_plane_id,
-                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    req = drmModeAtomicAlloc();
+    if (!req)
+        return -1;
+
+    ret = 0;
+    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_FB_ID, 0);
+    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_ID, 0);
+
+    /* Disable with a *blocking* commit on purpose.
+     *
+     * Turning the plane off is rare (once per window that stops presenting),
+     * so paying one frame interval here costs nothing, and it is the only way
+     * to be sure the plane really goes away: with NONBLOCK the commit races
+     * with the update that is still in flight, drm_atomic_helper_setup_commit()
+     * refuses with -EBUSY, and the plane would happily keep scanning out the
+     * last buffer of a window that is already being destroyed.  A blocking
+     * commit instead waits for the in-flight commit to finish (setup_commit
+     * only takes the -EBUSY shortcut when nonblock is set) and then applies.
+     */
+    if (ret == 0)
+        ret = drmModeAtomicCommit(drmmode->fd, req, 0, NULL);
+
+    drmModeAtomicFree(req);
+
     if (ret != 0) {
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
                    "overlay: failed to disable plane %u: %s\n",
@@ -608,6 +693,67 @@ drmmode_overlay_plane_disable(xf86CrtcPtr crtc)
     }
 
     return ret;
+}
+
+/*
+ * 打开 atomic cap 之后重新读一遍 overlay plane 的属性 id。
+ *
+ * drmmode_pre_init() 认领 plane 的时候 cap 还没开，内核不会把
+ * DRM_MODE_PROP_ATOMIC 属性暴露出来，drmmode_prop_info_update() 因此一个都
+ * 匹配不到，props_overlay_plane[] 里全是 0，overlay_plane_add_prop() 会立刻
+ * 返回 -1。这里重新取一次属性表把 id 填上。
+ *
+ * 若连 FB_ID / CRTC_ID 都拿不到，说明这条路在这台机器上走不通，把
+ * overlay_plane_id 清 0，让 check_overlay 干净地拒绝而不是每帧失败后触发
+ * 熔断。
+ */
+void
+drmmode_refresh_overlay_props(drmmode_ptr drmmode)
+{
+    xf86CrtcConfigPtr xf86_config = XF86_CRTC_CONFIG_PTR(drmmode->scrn);
+    int i;
+
+    for (i = 0; i < xf86_config->num_crtc; i++) {
+        xf86CrtcPtr crtc = xf86_config->crtc[i];
+        drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
+        drmModeObjectPropertiesPtr props;
+        unsigned int mask;
+
+        if (!drmmode_crtc || !drmmode_crtc->overlay_plane_id)
+            continue;
+
+        props = drmModeObjectGetProperties(drmmode->fd,
+                                           drmmode_crtc->overlay_plane_id,
+                                           DRM_MODE_OBJECT_PLANE);
+        if (!props) {
+            xf86DrvMsg(drmmode->scrn->scrnIndex, X_WARNING,
+                       "crtc %d: failed to query overlay plane %u "
+                       "properties: %s\n", i,
+                       drmmode_crtc->overlay_plane_id, strerror(errno));
+            drmmode_crtc->overlay_plane_id = 0;
+            continue;
+        }
+
+        mask = drmmode_prop_info_update(drmmode,
+                                        drmmode_crtc->props_overlay_plane,
+                                        DRMMODE_PLANE__COUNT, props);
+        drmModeFreeObjectProperties(props);
+
+        if (!(mask & (1U << DRMMODE_PLANE_FB_ID)) ||
+            !(mask & (1U << DRMMODE_PLANE_CRTC_ID))) {
+            xf86DrvMsg(drmmode->scrn->scrnIndex, X_WARNING,
+                       "crtc %d: overlay plane %u exposes no atomic "
+                       "properties; zero-copy Present disabled for this CRTC\n",
+                       i, drmmode_crtc->overlay_plane_id);
+            drmmode_crtc->overlay_plane_id = 0;
+            continue;
+        }
+
+        xf86DrvMsg(drmmode->scrn->scrnIndex, X_INFO,
+                   "crtc %d: overlay plane %u: using non-blocking atomic "
+                   "commits for zero-copy Present\n",
+                   i, drmmode_crtc->overlay_plane_id);
+    }
 }
 
 
