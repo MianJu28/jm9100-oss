@@ -23,7 +23,10 @@ BUILD=${XORG_BUILD:-$SRC/build-glx}
 PC_SHIM=${PC_SHIM:-/tmp/pkgconfig}
 SRC_DIR=$REPO/src/xddx-mwv207
 MODULE=mwv207oss_drv.so
-MODULE_DIR=/usr/lib/xorg/modules/drivers
+# 系统 X 的模块根目录。自编核心必须把 DEFAULT_MODULE_PATH 编成这个值，
+# 否则会去 /usr/lib/aarch64-linux-gnu/xorg/modules 找 .so 而全部加载失败。
+MODULE_PATH=/usr/lib/xorg/modules
+MODULE_DIR=$MODULE_PATH/drivers
 INSTALLED=$MODULE_DIR/$MODULE
 BACKUP=$INSTALLED.mwv207-bak
 CONF=/usr/share/X11/xorg.conf.d/10-mwv207-oss.conf
@@ -51,6 +54,17 @@ is_our_core() {
     [ -f "$CORE_OUT" ] && [ "$(md5sum "$1" | cut -d' ' -f1)" = "$(md5sum "$CORE_OUT" | cut -d' ' -f1)" ]
 }
 die() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+
+# 读出一个 Xorg 二进制编死的默认模块搜索路径。
+# 有 -showDefaultModulePath 就直接问它(最可靠，不依赖 strings 格式)。
+# 注意 Xorg 把这个值打到 stderr(ErrorF)，所以必须 2>&1 合流后再筛，
+# 且要从混合输出里捞出那条绝对路径本身。
+core_module_path() {
+    local bin=$1
+    [ -x "$bin" ] || return 1
+    "$bin" -showDefaultModulePath 2>&1 | grep -m1 '^/' && return 0
+    strings "$bin" 2>/dev/null | grep -m1 '^/usr.*/xorg/modules$'
+}
 
 need_sudo() {
     if [ "$(id -u)" -ne 0 ]; then
@@ -90,7 +104,7 @@ EOF
 ensure_configured() {
     ensure_dri_pc
     if [ -f "$BUILD/build.ninja" ]; then
-        grep -q "glx *: *true" "$BUILD/meson-info/intro-buildoptions.json" 2>/dev/null || true
+        check_module_dir
         return
     fi
     log "[INFO] 配置构建目录 $BUILD(GLX 打开)"
@@ -98,8 +112,32 @@ ensure_configured() {
         --buildtype=release -Dglamor=true -Dxorg=true -Dglx=true -Ddri1=false \
         -Ddri2=true -Ddri3=true -Dxnest=false -Dxvfb=false -Dxephyr=false \
         -Dxdmcp=false -Dsystemd_logind=false -Dudev=true \
+        -Dmodule_dir="$MODULE_PATH" \
         -Dxkb_dir=/usr/share/X11/xkb -Dxkb_output_dir=/var/lib/xkb \
         -Dsha1=libnettle || die "meson setup 失败"
+}
+
+# 核心二进制里编死的模块搜索路径必须是系统实际用的那个。
+# meson.build:291  module_dir = join_paths(libdir, module_dir)
+# include/meson.build:370  DEFAULT_MODULE_PATH = prefix + module_dir
+# 若不覆盖 module_dir，--libdir=lib/aarch64-linux-gnu 会把默认路径变成
+# /usr/lib/aarch64-linux-gnu/xorg/modules（该目录不存在），自编 Xorg 一启动
+# 就 "couldn't open module ..." → "No drivers available" → "no screens found"，
+# lightdm 无限 auto-restart。必须用绝对路径覆盖（join_paths 遇绝对路径直接胜出）。
+check_module_dir() {
+    local hdr=$BUILD/include/xorg-config.h
+    [ -f "$hdr" ] || return 0
+    local cur
+    cur=$(sed -n 's/^#define DEFAULT_MODULE_PATH "\(.*\)"$/\1/p' "$hdr" | head -1)
+    if [ "$cur" = "$MODULE_PATH" ]; then
+        return 0
+    fi
+    log "[WARN] 构建目录的 DEFAULT_MODULE_PATH 是 '${cur:-未知}'，应为 $MODULE_PATH，重新配置"
+    meson configure "$BUILD" -Dmodule_dir="$MODULE_PATH" >/dev/null || die "meson configure 失败"
+    cur=$(sed -n 's/^#define DEFAULT_MODULE_PATH "\(.*\)"$/\1/p' "$hdr" | head -1)
+    [ "$cur" = "$MODULE_PATH" ] \
+        || die "重新配置后 DEFAULT_MODULE_PATH 仍是 '${cur:-未知}'"
+    log "[INFO] 已修正为 $MODULE_PATH（核心需重编才生效，--install 会自动重编）"
 }
 
 prepare_tree() {
@@ -162,6 +200,15 @@ do_status() {
     if [ -f "$CORE_OUT" ]; then
         log "  $CORE_OUT"
         log "  md5=$(md5sum "$CORE_OUT" | cut -d' ' -f1)  mtime=$(date -r "$CORE_OUT" '+%F %T')"
+        local mp
+        mp=$(core_module_path "$CORE_OUT")
+        if [ "$mp" = "$MODULE_PATH" ]; then
+            log "  默认模块路径: $mp (正确)"
+        else
+            log "  默认模块路径: ${mp:-读取失败} (错误! 应为 $MODULE_PATH)"
+            log "  => 装上去会导致 'no screens found'。修法:"
+            log "     meson configure $BUILD -Dmodule_dir=$MODULE_PATH && ninja -C $BUILD $CORE_TARGET"
+        fi
     else
         log "  (未构建)"
     fi
@@ -228,6 +275,13 @@ do_install() {
         fi
     fi
     log "[INFO] 安装 $CORE_OUT -> $INSTALLED_XORG"
+    # 装之前先确认核心的默认模块路径是对的。装错的核心会导致 X 直接起不来
+    # (no screens found)，而且连 ssh 之外的界面全没了，代价很高。
+    local corepath
+    corepath=$(core_module_path "$CORE_OUT")
+    if [ "$corepath" != "$MODULE_PATH" ]; then
+        die "核心的默认模块路径是 '$corepath'，应为 '$MODULE_PATH'。先跑: meson configure $BUILD -Dmodule_dir=$MODULE_PATH 并重编"
+    fi
     $SUDO cp -a "$CORE_OUT" "$INSTALLED_XORG" || die "安装 Xorg 失败"
 
     # 安装 xorg 配置，让 X 选中 mwv207oss；保留原配置备份
