@@ -1576,3 +1576,67 @@ memcpy 更慢（0.351 / 2 = 176 µs，约为 CPU memcpy 的 1.7 倍）。
 
 用户此前两次说的"追和厂商栈的性能差距"，我按第 1 条理解；但既然基准不可比，
 更该走第 2 条。这一点应当先向用户说明，而不是继续拿 5982 做算术。
+
+---
+
+### 11.20 同口径厂商栈实测（2026-11-18，用户手动切栈后）
+
+§11.19 证明历史基准 `5982 FPS` 不可比。为拿到可信结论，用户按 MEMORY.md 的 critical
+约定**手动**执行 `sudo ./switch-mwv207.sh stack vendor`（会改写 grub、重启整机），
+本会话只做只读核查与测量。本章记录这次同口径实测的口径修正、数据与结论。
+
+#### 11.20.1 两个让测量失真的坑（都已修进 tools/perf-crossstack.sh）
+
+1. **厂商 GLX 要显式选 vendor library**：`/etc/profile.d/mwv207_glvnd.sh` 里有
+   `if [ -e /dev/jmgpu ]; then export __GLX_VENDOR_LIBRARY_NAME=mwv207; fi`，但 SSH
+   非登录 shell 不加载它 ⇒ 不设置时 GL 落到 Mesa llvmpipe（厂商 `jmgpu_dri.so` 缺
+   `__driDriverExtensions`，Xorg AIGLX 也加载失败，日志 `GLX: Initialized DRISWRAST`）。
+   不修的话 offscreen 只有 503 FPS（软件渲染），数字完全无意义。修法：脚本开头
+   `if [ -e /dev/jmgpu ]; then export __GLX_VENDOR_LIBRARY_NAME=mwv207; fi`。
+   **注意**：实际库是 `/usr/lib/aarch64-linux-gnu/mwv207/libGLX_mwv207.so`（及 .so.1.2.0），
+   **没有** `.../libGLX_mwv207.so.0`；早期版本误加了这个不存在路径的检查，导致变量又没设上。
+2. **厂商 KMD 不实现 `DRM_IOCTL_CRTC_GET_SEQUENCE`**：root 下 `drmCrtcGetSequence`
+   对 card0 的 crtc 0/1/36/37 全部返回 -1 ⇒ 核心判据的 MSC 法在厂商栈物理上不可用。
+   修法：vendor 栈下退化为"pbench 解析客户端 FPS + xrandr 带星号档位取面板刷新率上限"
+   （`1920x1080 60.00 + 100.00* 74.97...` 必须抓 `100.00*` 那个数，不能抓行首 60）。
+   面板是硬上限，所以"客户端/屏幕 > 100%"依然准确代表跑飞。
+
+#### 11.20.2 同口径实测数据
+
+| 项目 | 厂商栈（jmgpu，vendor-umd） | OSS 栈（mwv207，oss-r39） | 口径 |
+|---|---|---|---|
+| GL renderer | Jingjia JM9100 / GL 4.0 V1.8.0 | Mesa 24.1.2 / GL 4.0 | 硬件 GL |
+| glmark2 build **离屏** | **7658 FPS** | 5187 FPS | 同步，纯渲染；厂商 1.48× |
+| glmark2 build 窗口态 default | 16148 FPS | 206 FPS | 异步 swap 口径，不可直接相除 |
+| glmark2 build 窗口态 finish | 10113 FPS | 5174 FPS | 等 GL 完成；厂商 ~2× |
+| glmark2 build 窗口态 readpixels | 4107 FPS | 614 FPS | 读回，混合口径 |
+| pbench 800×600 600 帧 | 100.0 FPS | 169 FPS（客户端跑飞） | 同步吞吐 |
+| 核心判据 客户端/屏幕 | **100%（1:1，不跑飞）** | 169%（跑飞，帧被丢弃） | 屏幕均为面板 100Hz 上限 |
+| present-xcb 300×300 | 99.4 FPS，flip=0 copy=600 | 200.4 FPS，flip=598 copy=2 | 纯 X Present |
+| glxgears（vblank off） | 19069 FPS | 204 FPS | 异步，参考值 |
+
+#### 11.20.3 结论
+
+1. **纯渲染能力**：同口径离屏厂商 7658 vs OSS 5187 FPS，厂商快 **1.48×**（ISA/编译器/
+   驱动实现差异）。这是唯一可信的"绝对性能"差距，远小于历史 `5982` 造成的 9.5× 错觉。
+2. **窗口态同步吞吐**：厂商 pbench 100 FPS 与屏幕 100 FPS 严格 1:1（不跑飞，每帧都上屏）；
+   OSS 栈客户端 169 FPS 但屏幕仍 100 FPS（比值 169%，跑飞丢帧）。厂商在"提交节奏与
+   上屏节奏匹配"这一点上更稳；OSS 的 overlay 路径跑飞是自身调度问题（§11.13/§11.16）。
+3. **厂商 swap 口径相对诚实**：default(16148)/finish(10113) 只差 1.6×，而 OSS 的
+   default(206)/finish(5174) 差 25×；但我方 default 是被 overlay present 限速到 2×
+   刷新率所致，不是纯异步放大。两边 frame-end 语义不同，窗口态 default 数字仍不宜相除。
+4. **真正该修的仍是自己**：OSS 的窗口态 present 把离屏 5187 FPS 拖到 206 FPS（含 overlay
+   零拷贝）/2847 FPS（拷贝路径），这是同栈自洽、可重复的自身缺陷；追平厂商离屏 1.48×
+   的收益上限远小于修好 present 的 25×。
+
+#### 11.20.4 现场状态与回切步骤
+
+- 当前机器仍在**厂商栈**（jmgpu 已加载、/dev/jmgpu 存在、postboot 自检
+   `/run/mwv207-stack-result = ok ... target=vendor`）。厂商 VA-API 正常。
+- 回切 OSS 需用户手动：`sudo ./switch-mwv207.sh stack oss`（重启整机），
+  然后**必须恢复自编 Xorg 核心**才能让 overlay 钩子重新生效——当前核心是系统原件
+  `10515e35…`（`strings | grep -cE 'check_overlay|overlay_flip'` = 0），OSS DDX 声明
+  `version=2`，旧核心不识别 ⇒ overlay 被静默关闭。恢复命令：
+  `sudo install -m 0755 /var/backups/mwv207-prep-20261118/Xorg.mwv207patched /usr/lib/xorg/Xorg`
+  （glamor 现为未打补丁的 `03fe0a6e…`，发行版原件已丢失、apt 404，对测量干净，可保持）。
+

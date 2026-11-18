@@ -58,6 +58,16 @@ done
 [ -n "$D" ] || { say "[错误] 120s 内没有可用的 X display，厂商 DDX 可能起不来。"; say "       请看: sudo tail -50 /var/log/Xorg*.log"; exit 1; }
 export DISPLAY=$D
 export XAUTHORITY=/home/admin/.Xauthority
+# 厂商 GL 走 GLVND vendor library (2026-11-18 实测补)：
+# SSH 非登录 shell 不加载 /etc/profile.d/mwv207_glvnd.sh，若不显式设置，
+# libGL 落到 Mesa llvmpipe —— 厂商 jmgpu_dri.so 缺 __driDriverExtensions，
+# Xorg 的 AIGLX 也加载失败 ("AIGLX error: jmgpu exports no extensions")。
+# 设了之后 glxinfo renderer = Jingjia JM9100，glmark2 offscreen 8025 FPS。
+# 只在厂商栈 (/dev/jmgpu 存在) 设置；OSS 栈下不设，避免指向不存在的厂商 GLX。
+if [ -e /dev/jmgpu ]; then
+    export __GLX_VENDOR_LIBRARY_NAME=mwv207
+fi
+
 say "[ok] X 在 $D"
 
 # ---- 5. 确认 GL 真的走厂商 UMD ----

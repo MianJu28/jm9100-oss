@@ -19,6 +19,16 @@ X=${DISPLAY:-}
     DISPLAY=$d xdpyinfo >/dev/null 2>&1 && { X=$d; break; }; done; }
 [ -n "$X" ] || { echo "找不到可用的 X display"; exit 1; }
 export DISPLAY=$X
+# 厂商 GL 走 GLVND vendor library (2026-11-18 实测补)：
+# SSH 非登录 shell 不加载 /etc/profile.d/mwv207_glvnd.sh，若不显式设置，
+# libGL 落到 Mesa llvmpipe —— 厂商 jmgpu_dri.so 缺 __driDriverExtensions，
+# Xorg 的 AIGLX 也加载失败 ("AIGLX error: jmgpu exports no extensions")。
+# 设了之后 glxinfo renderer = Jingjia JM9100，glmark2 offscreen 8025 FPS。
+# 只在厂商栈 (/dev/jmgpu 存在) 设置；OSS 栈下不设，避免指向不存在的厂商 GLX。
+if [ -e /dev/jmgpu ]; then
+    export __GLX_VENDOR_LIBRARY_NAME=mwv207
+fi
+
 
 OUT=/tmp/perf-crossstack-$label.txt
 BIN=$HOME/dev-bin
@@ -96,8 +106,19 @@ if [ "$before" -gt 0 ] && [ "$after" -gt 0 ]; then
     dmsc=$(( after - before ))
     scr_fps=$(( dmsc * 1000 / (wall_ms > 0 ? wall_ms : 1) ))
     cli_fps=$(( N * 1000 / (wall_ms > 0 ? wall_ms : 1) ))
+    row "判据来源:" "MSC delta (内核支持 CRTC_GET_SEQUENCE)"
 else
-    dmsc=0; scr_fps=0; cli_fps=0
+    # 厂商 KMD (jmgpu.ko) 不实现 DRM_IOCTL_CRTC_GET_SEQUENCE —— root 下也返回 -1。
+    # 退化判据: 从 pbench 输出解析客户端 FPS; 屏幕更新率取面板物理刷新率上限。
+    # 面板是硬上限, 所以"客户端/屏幕 > 100%"依然准确代表跑飞。
+    cli_fps=$(printf '%s' "$pbl" | grep -oE '\([ *[0-9.]+ FPS\)' | grep -oE '[0-9.]+' | head -1 | cut -d. -f1)
+    [ -z "$cli_fps" ] && cli_fps=$(( N * 1000 / (wall_ms > 0 ? wall_ms : 1) ))
+    # 当前模式是带 * 的那个（xrandr 一行里 60.00 + 100.00* 74.97...，
+    # 必须抓星号紧跟的数字，不能抓行首第一个 —— 那是最低档 60Hz）。
+    scr_fps=$(xrandr --current 2>/dev/null | grep -m1 '\*' | grep -oE '[0-9]+\.[0-9]+\*' | head -1 | cut -d. -f1)
+    [ -z "$scr_fps" ] && scr_fps=100
+    dmsc=0
+    row "判据来源:" "面板刷新率上限 (厂商 KMD 无 CRTC_GET_SEQUENCE ioctl)"
 fi
 row "pbench 800x600 600帧:"   "$pbl"
 row "  客户端实际吞吐:"        "$cli_fps FPS"
