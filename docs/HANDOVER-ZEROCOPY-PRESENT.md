@@ -1799,3 +1799,48 @@ Xorg 日志确认 `glamor X acceleration enabled on MWV207`，`verify-overlay-pr
 - overlay 侧剩下唯一可削的是每帧 `ADDFB2`+`RMFB`（401/401，约 22µs/帧），但它有 use-after-free 风险（§11.16），需要完整 pixmap 生命周期回归，且 patched glamor 下 overlay 与拷贝 CPU 已持平（§11.23），收益不改变端到端结论。
 - 现场保持：overlay ON 默认、自编核心 `91ee2d4b…`、patched glamor `6a1c6822…`、`verify-overlay-present.sh` PASS=4 FAIL=0、`systemctl running`。
 
+
+#### 11.25 D5 三窥孔（OPT_DIV/OPT_FFMA/OPT_SET）调查：正确但无收益，不开（2026-11-19）
+
+用户要求把优化范围扩大到全仓库（UMD+KMD+DDX）。`docs/api/11-FIX-FEASIBILITY.md` 的
+D5 是少数仍未做的 UMD 性能项：开启三个 NIR 窥孔 `OPT_DIV`/`OPT_FFMA`/`OPT_SET`（默认全关），
+文档标「小改动 + 大验证，潜在性能收益，但需全量着色器回归」。
+
+**11.25.1 三个窥孔是运行时 env 开关，不是编译期**
+`src/mwv207-umd/drivers/mwv207/nir/mwv207_lower.c:1562`
+`#define do_by_default(OPT) (debug_get_bool_option("OPT_"#OPT, false))`；
+调用点 `:1622 if (do_by_default(DIV)) ...fdiv`、`:1677 FFMA`、`:1680 SET`。
+默认 false，但可用 `OPT_DIV=1 OPT_FFMA=1 OPT_SET=1` 在**已安装驱动上直接 A/B，零重编、零切栈、零换栈污染**。
+注意 `debug_get_bool_option` 认小写/大写前缀（实测 `OPT_DIV=1` 生效，见下 NIR diff）。
+
+**11.25.2 确认开关真的生效（NIR dump）**
+`winsys/mwv207/drm/mwv207_drm_winsys.c` 的 debug 选项名是小写 `mwv207_debug`（不是 `MWV207_DEBUG`），
+`nir_all=0x201` 在 `mwv207_compiler.c:500` dump `mwv207_lower()` 之后的 NIR。
+- `env mwv207_debug=nir_all /tmp/peep …` → 585 行 NIR；
+- `env mwv207_debug=nir_all OPT_DIV=1 OPT_FFMA=1 OPT_SET=1 /tmp/peep …` → 581 行。
+diff 实证窥孔真的改了编译产物：`flt32 + b2f32` → `slt`（OPT_SET 把比较转浮点消掉），
+`ffma`/`frcp` 序列重排（OPT_FFMA/OPT_DIV），`mov` 死指令减少。⇒ 不是「env 被忽略」。
+
+**11.25.3 正确性：像素级一致**
+`tests/shader-peephole/peep.c`（EGL surfaceless，256×256，覆盖 fdiv/mul+add/cmp→float 三类表达式）
+以 `EGL_PLATFORM=surfaceless` 跑：baseline（全关）与 DIV-only / FFMA-only / SET-only / 三者全开
+逐像素比较 `maxdiff=0 bytes_diff=0/262144`，renderer 均为 `MWV207 (JingjiaMicro Corporation)`。
+⇒ 这几个表达式上窥孔**正确**，但正确性不是瓶颈（本来也没坏）。
+
+**11.25.4 性能：全部在噪声内，无收益**（`glmark2 --off-screen`，DISPLAY=:1，各 3 次）
+| benchmark | OPT off | 三者全开 | 判定 |
+|---|---|---|---|
+| build | 5189 / 5228 / 5335 | 5315 / 5291 / 5247 | 噪声内 |
+| bump | 5871 / 5925 / 5861 | 5889 / 5886 / 5900 | 噪声内 |
+| pulsar | 3557 / 3553 / 3563 | 3561 / 3541 / 3573 | 噪声内 |
+| shading | 3683 / 3707 / 3708 | 3691 / 3689 / 3673 | 噪声内 |
+全部四个（含 shader-heavy 的 bump/pulsar/shading）差异 <1%，且方向不一致 ⇒ **无可测收益**。
+
+**11.25.5 结论**
+D5 三项窥孔编译正确、像素一致，但在本 UMD/硬件上不产生可测性能提升，按「measurement-driven」
+原则**不默认开启、不写死改动**。原因合理：现代 NIR 上游已在其之前做了大量代数优化，
+这些遗留窥孔命中的冗余模式在 glmark2 这类负载里几乎不出现；它们当年是为旧编译路径写的。
+又一个「可优化点」被实测证伪（继 §11.21/§11.23/§11.24 之后）。
+证据留档：`/tmp/jm-evidence/{nir_off,nir_on}.txt`（585 vs 581 行 NIR diff）、
+`peep_{none,all}.rgba`（逐像素一致）。
+现场未做任何持久改动：env 只在单次进程生效，X/驱动/glmark2 配置保持原样，git 工作树干净。
