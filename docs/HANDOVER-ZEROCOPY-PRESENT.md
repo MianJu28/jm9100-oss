@@ -885,3 +885,146 @@ server generation 的 zero-copy 通路**。
 若将来必须突破 100Hz，需要走 KMD 侧：让 overlay 提交复用 primary 的 page
 flip 事件（每次提交带 `DRM_MODE_PAGE_FLIP_EVENT` 并由 DDX 自己回收事件），
 或给该 CRTC 引入 `no_vblank` 语义。两条路都要改内核，且会牺牲撕裂安全。
+
+> 后续：这条已经做掉了，见 §11.11 —— KMD 补 `no_vblank`/`fake_vblank`、DDX
+> 改回 atomic NONBLOCK，窗口态 overlay present 从 100 FPS 提到 200 FPS。
+
+### 11.11 突破 100Hz：KMD 补 `no_vblank`/`fake_vblank` + DDX 改 atomic NONBLOCK（2026-11-18）
+
+§11.10.4 把「突破 100Hz」列为需要改内核的可选项。这一节就是把它做完的结果：
+窗口态 overlay present 从 **100 FPS 提到 200 FPS**（`vblank_mode=0` 下 260 FPS），
+而零拷贝本身没有退化。
+
+#### 11.11.1 为什么 legacy `drmModeSetPlane` 一定慢
+
+`drmModeSetPlane` → `DRM_IOCTL_MODE_SETPLANE` → 内核 `setplane_internal()` →
+`plane->funcs->update_plane`（本 KMD 是 `drm_atomic_helper_update_plane`）→
+**阻塞** `drm_atomic_commit(state)`。阻塞意味着提交必须等整个 `commit_tail`
+跑完，其中包含 `mwv207_atomic_commit_tail()` 里的
+`drm_atomic_helper_wait_for_vblanks()`，于是一次 overlay 更新吃掉一个完整帧
+周期。strace 的 `DRM_IOCTL_MODE_SETPLANE` 中位数 **9.774ms**（100Hz 面板的
+帧周期）、方差极小，就是这条链路在精确限速。
+
+`drmModeAtomicCommit(DRM_MODE_ATOMIC_NONBLOCK)` 走
+`drm_atomic_nonblocking_commit()` → `config->funcs->atomic_commit(dev, state, true)`
+→ `drm_atomic_helper_commit()` 里 `queue_work(system_unbound_wq, &state->commit_work)`，
+ioctl 立刻返回。改完后实测 `DRM_IOCTL_MODE_ATOMIC` 中位数 **13 微秒**。
+
+#### 11.11.2 NONBLOCK 单用会永久 EBUSY —— 必须配 `no_vblank`
+
+`drm_atomic_helper_setup_commit(state, nonblock)` 里，nonblock 时如果旧的
+CRTC commit 还没完成就返回 `-EBUSY`：
+
+```
+if (nonblock && old_crtc_state->commit &&
+    !try_wait_for_completion(&old_crtc_state->commit->flip_done))
+        return -EBUSY;
+```
+
+而 `commit->flip_done` 只有两种完成方式：
+
+1. CRTC 的 vblank 事件送达（`drm_crtc_send_vblank_event()` →
+   `drm_send_event_timestamp_locked()` → `complete_all(e->completion)`）；
+2. `new_crtc_state->no_vblank` 为真时，`drm_atomic_helper_fake_vblank()` 在
+   commit 上下文里立刻把事件送掉。
+
+plane-only 提交若**不带** `DRM_MODE_PAGE_FLIP_EVENT`，内核根本不会为它绑定
+`flip_done`，于是第一条永不触发；第二条又因为驱动没设 `no_vblank` 而跳过 ⇒
+**首帧成功后提交槽再也不释放**，之后每次提交都 `-EBUSY`，overlay 静默退化到
+拷贝路径（实测客户端飙到 6000+ FPS，`dmesg` 里 `PLANE:35` 提交数为 0）。
+
+所以 KMD 侧必须做两件事：给 plane-only 提交设 `no_vblank`，并在
+`commit_tail` 里调 `fake_vblank`。
+
+#### 11.11.3 KMD 改动
+
+`dc/mwv207_kms.c` 的 `mwv207_atomic_commit_tail()`，在
+`mwv207_atomic_prepare_vblank(dev, old_state)` **之前**插入：
+
+```c
+drm_atomic_helper_fake_vblank(old_state);
+mwv207_atomic_prepare_vblank(dev, old_state);
+```
+
+**顺序不能反**：`mwv207_crtc_prepare_vblank()` 会把 `crtc->state->event`
+搬进 `va->event` 并置 `crtc->state->event = NULL`；先跑就没事件可发，
+`flip_done` 回到永不完成。反过来先 `fake_vblank`，它把
+`new_crtc_state->event` 置 NULL（`swap_state` 之后即 `crtc->state->event`），
+`prepare_vblank` 看到 NULL 自然跳过，无需再改它。
+
+`dc/mwv207_va.c` 的 `mwv207_crtc_atomic_check()`：
+
+```c
+if (drm_atomic_crtc_needs_modeset(crtc_state))
+        return 0;
+
+for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
+        if (plane->type != DRM_PLANE_TYPE_PRIMARY)
+                continue;
+        if (old_plane_state->crtc == crtc || new_plane_state->crtc == crtc) {
+                primary_changed = true;
+                break;
+        }
+}
+
+if (!primary_changed)
+        crtc_state->no_vblank = true;
+```
+
+主平面一动就退回真 vsync 语义（`no_vblank` 保持默认 false），只有"仅改
+overlay 平面"的提交才走快速路径。这里**必须 old/new 两侧都判**：只看
+`for_each_new_plane_in_state` 时，主平面被摘下（new->crtc 变 NULL）会漏判，
+否则会把正在扫描的输出撕掉。
+
+#### 11.11.4 DDX 改动
+
+1. **用 prctl 拿 atomic cap**。§11.9 的黑名单仍然存在，但 cap 是 **per-fd**
+   的能力位：`driver.c` 在 `drmmode_pre_init()` 之后用
+   `prctl(PR_GET_NAME)` 存下进程名，若首字母是 `'X'` 就
+   `prctl(PR_SET_NAME, "mwv207x")`，申请 `DRM_CLIENT_CAP_ATOMIC`，随即改回
+   原名。探针验证：改名回恢复后 cap 依然有效（`atomic cap stays enabled
+   after renaming back: fd=3 ok`）。
+2. **`drmmode_refresh_overlay_props()`**。plane 是在 `drmmode_pre_init()` 里
+   认领的，那时 cap 还没开，`DRM_MODE_PROP_ATOMIC` 属性不可见，
+   `props_overlay_plane[]` 全是 0。开完 cap 要重新
+   `drmModeObjectGetProperties()` + `drmmode_prop_info_update()` 把 prop id
+   填上；如果连 `FB_ID`/`CRTC_ID` 都拿不到，就把 `overlay_plane_id` 清 0，
+   让 `check_overlay` 干净地拒绝而不是每帧失败后熔断。
+3. **`drmmode_overlay_plane_set()` 改回 atomic NONBLOCK**（10 个
+   `drmModeAtomicAddProperty` + `drmModeAtomicCommit(..., NONBLOCK, NULL)`）。
+4. **`drmmode_overlay_plane_disable()` 反而要用阻塞提交**。关平面是低频操作
+   （每个停止 present 的窗口一次），付一个帧周期无所谓，但它是唯一能保证
+   平面真的关掉的方式：NONBLOCK 会和飞行中的更新抢提交槽，返回 `-EBUSY` 后
+   平面继续扫描**已经被销毁的窗口的最后一帧**。实测这样会在关窗口时留下
+   86 条 `(EE) overlay: failed to disable plane 35: Device or resource busy`。
+   阻塞提交会先等飞行中的 commit 完成（`setup_commit` 只在 nonblock 时才走
+   `-EBUSY` 捷径）再应用。
+
+#### 11.11.5 实测
+
+| 指标 | legacy SetPlane（§11.10） | atomic NONBLOCK + no_vblank |
+|---|---|---|
+| `DRM_IOCTL_MODE_ATOMIC` / `SETPLANE` 中位数 | 9.774 ms | **13 µs** |
+| `DRM_IOCTL_MODE_SETPLANE` 次数 | 501 | **0** |
+| overlay present 帧率（400x300，vsync 开） | 100 FPS | **200 FPS** |
+| 同上，`vblank_mode=0` | 100 FPS | **260 FPS** |
+| glmark2 `build` | 100 FPS / Score 100 级 | FPS 194 / Score 193 |
+| 关窗口时 `(EE) failed to disable plane` | — | **0**（改阻塞前是 86） |
+
+结构性与稳定性判据不变：`tools/verify-overlay-present.sh` → **PASS=4
+FAIL=0**，debugfs 里 `plane[35]` 挂在 `crtc_0` 且 `fb` 非零；12 轮建/销窗口
+压力测试后 `failed to point the plane`、`disabling the zero-copy path`、
+`atomic commit failed`、`failed to disable plane` 全为 **0**。
+
+`still busy` 仍会出现（压力测试后 22 条）：那是正常的提交槽背压，按 §11.10.3
+只计入 `overlay_busy`、不参与熔断。
+
+#### 11.11.6 仍然存在的上限
+
+200 FPS 依然不是拷贝路径那种"无限"：`present.c` 用
+`mwx_queue_vblank()` 在下一个 vblank 才 `present_event_notify()`，所以
+Present 的回执仍然按刷新率节奏发放，只是不再阻塞 X 的事件循环。要继续往上
+得让 DDX 不等 vblank 就回执——那会牺牲撕裂安全，且需要自己精确管理 FB 生命
+周期（`overlay_fb_id` 在飞行中就被 `RmFB` 会被内核拒绝或导致花屏）。
+当前 2× 刷新率已经消除了"零拷贝把帧率砍半"这个最刺眼的代价，剩下的是
+vsync 语义本身的边界。
