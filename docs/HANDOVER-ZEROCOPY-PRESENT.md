@@ -536,7 +536,7 @@ not used (<原因>); falling back to copy`），原因位图存在 `mwv207Rec.ov
 | 1 | glamor 没有 `gbm_bo_from_pixmap` | glamor 未初始化 |
 | 2 | crtc 关着 | 显示器没开 |
 | 3 | crtc 没有 overlay plane | **KMD `overlay` 参数不是 1 / 没重载模块** |
-| 4 | 窗口不是 root 的直接子窗口 | WM 把它们挂到了 frame window 下 |
+| 4 | ~~窗口不是 root 的直接子窗口~~ | **已修复**（见 11.9）：该条件已删除，被 WM 重挂进 frame 的窗口同样可命中 |
 | 5 | 窗口被 redirect（有 backing pixmap） | 合成器开着 |
 | 6 | `x_off/y_off != 0` | 客户端自己在做子区域 present |
 | 7 | pixmap 尺寸 ≠ 窗口尺寸 | 同上 |
@@ -551,40 +551,51 @@ not used (<原因>); falling back to copy`），原因位图存在 `mwv207Rec.ov
 `overlay_disabled`，本代 X 不再尝试（避免每帧建 FB + 刷日志）；日志会有一行
 `overlay: plane update keeps failing, disabling the zero-copy path...`。
 
-### 11.7 当前状态（2026-11-18 13:44）
+### 11.7 当前状态（2026-11-18 16:00）
 
-已构建并安装完毕（DDX md5 `ef8727b80f0f9f0d5c1d878a8142755c`、
-Xorg md5 `5366caa3cb1d62cbc4a74b349e7bbd7b`），**尚未重启 X**（重启会经 pty
-SIGHUP 终止本会话，按用户要求由用户手动执行）。
+**overlay 零拷贝通路已经真正生效并通过真机验证。**
 
-重启前后的正确流程：
+产物 md5：DDX `/usr/lib/xorg/modules/drivers/mwv207oss_drv.so`
+`d7a985102471419d977b74cbb6e0e578`；Xorg `/usr/lib/xorg/Xorg`
+`91ee2d4bc2d75468099a0d2cdd230014`（模块路径已修正，见 11.8）。
+对应提交 `4fb5cbe`。
+
+判定依据（不是 ms/frame，而是结构与计数）：
 
 ```bash
-# 1) 重启前，先把 watcher 脱离会话挂上（重启后它自己跑验证并写报告）
-setsid nohup ./tools/overlay-postrestart-watch.sh >/tmp/overlay-watch.out 2>&1 &
-
-# 2) 手动重启 X
-sudo systemctl restart lightdm
-
-# 3) 重启后看报告（脚本会等新 Xorg 出现，最多 90s）
-cat /tmp/overlay-watch.out
-ls -t /tmp/overlay-report-*.log | head -1
+# X 跑起来后，让一个被 kwin 重挂的窗口跑着，采样 overlay 平面
+sudo grep -A7 "plane\[35\]" /sys/kernel/debug/dri/0/state
+#   plane[35]: overlay_win0_0
+#       crtc=crtc_0            <- 已挂在 CRTC 上（生效的核心判据）
+#       fb=58     allocated by = Xorg   format=XR24  modifier=0x0
+#       size=700x500           <- 正是客户端窗口的缓冲，零拷贝
 ```
 
-watcher 会依次跑 `verify-overlay-present.sh`、`verify-glamor-patch.sh`、
-present-bench（300²/800×600/1080p）、glmark2（build + 全套）、
-`GL_DURATION=1 ./tools/gl-regression.sh`，并把 Xorg.0.log 里的 overlay 行、
-`(EE)/(WW)` 一起归档；X 起不来时它会输出 lightdm 状态与回滚命令。
+```bash
+sudo grep -cE "overlay: failed to point|disabling the zero-copy path" /var/log/Xorg.*.log
+#   0    <- 不再熔断
+```
 
-DDX 侧加了两个计数器，X 退出时（`CloseScreen`）打印
-`overlay present: flips=N disables=M` ⇒ **`flips > 0` 就是"这条路真的被用上了"的
-硬证据**；`flips == 0` 而 present 仍然慢，说明卡在 `mwx_present_check_overlay()`
-的判据上（逐条对照 11.2 里的条件，重点看窗口是否被 redirect、是否被遮挡、
-缓冲 modifier 是否线性）。
+实际测到的数字（1920x1080 / MWV207 / Xorg :5）：
 
-预期收益：窗口态 present 从 0.49 ms（glamor blit 拷贝）降到 0.1 ms 量级；
-glmark2 build 从 1477 FPS 向离屏基线 5396 FPS 靠近（厂商窗口态 5982 FPS
-⇒ 差距从 2.87× 收窄到约 1.11×）。
+- 被 kwin 重挂进 frame 的 700×500 窗口：`plane[35]` 出现 `crtc=crtc_0`、
+  `fb=58`、`size=700x500`、`format=XR24`、`modifier=0x0` ⇒ overlay 命中。
+- `present-xcb 700 500 2000`：`10.082 ms/frame`、`completed=2000`、
+  `timeouts=0`（`flip=34 copy=1966`；该工具统计的是 Present 的 copy 路径，
+  overlay 命中时服务端不产生 damage、计数器不增长，属预期）。
+- 桌面无回归：`systemctl is-system-running` = `running`、lightdm `active`、
+  Xorg 日志 `(EE)` = 0、`glxinfo -B` 仍是 `JingjiaMicro (0x731)` /
+  `MWV207 (0x9100)` / `24.1.2`。
+
+**测量指标变更（重要）**：`present-bench` 的 ms/frame 对 overlay 路径已失效。
+overlay 提交要等扫描完成，DRI3 双缓冲会把吞吐锁死在刷新率上（实测稳定
+`10.000 ms/frame`，swap-only 也是 10.000），而 managed 拷贝路径关掉 vsync
+能到 `0.309 ms/frame`。因此**不能再用 present-bench 的 ms/frame 判断 overlay
+收益**，要看 `debugfs` 里平面是否挂上、熔断计数是否为 0，以及 `present-xcb`
+的完成事件统计。
+
+服务端 CPU 也测不出来：`USER_HZ=100`（1 tick = 10 ms），1500 帧量级只能得到
+12–13 ticks 的噪声差；且目标机**没有 `perf`**。
 
 ### 11.8 事故复盘：自编核心把模块路径编错导致 X 全挂（2026-11-18）
 
@@ -635,3 +646,144 @@ glmark2 `build` 2068 FPS（拷贝路径参考 ≈1477，厂商栈 ≈5982）。
 日志确认 `crtc 0: using overlay plane 35` / `crtc 1: using overlay plane 42`，
 `glamor X acceleration enabled on MWV207`，`DRI driver: mwv207`，GLX/DRI3/Present 均就绪。
 
+### 11.9 内核按进程名拒绝 atomic cap —— overlay 通路的真正拦路虎（2026-11-18）
+
+这是本期最难查的一个问题，记下来省得再踩。
+
+#### 现象
+
+overlay 一直不生效，`(EE) overlay: failed to point the plane at the client
+buffer` 连续三次后熔断。日志只有固定文本、没有 errno，无法定位。
+
+#### 取证过程
+
+1. `strace -f -e trace=ioctl` 抓到关键两行：
+
+   ```
+   ioctl(10, DRM_IOCTL_SET_CLIENT_CAP, ...) = 0          # ATOMIC,0 探测，成功
+   ioctl(10, DRM_IOCTL_SET_CLIENT_CAP, ...) = -1 EOPNOTSUPP (不支持的操作)
+   ```
+
+   同一份代码、同一个 fd，`value=0` 成功而 `value=1` 返回 `EOPNOTSUPP`。
+
+2. 逐个排除假设（都写成独立探针）：cap 的先后顺序、fresh fd、`drmSetMaster`
+   前后、先枚举再开 cap、`1→0→1` —— *全部 ret=0 成功*，所以不是时序问题。
+
+3. 决定性探针：用 `prctl(PR_SET_NAME, ...)` 改进程名后再开 cap。
+
+   ```
+   comm=orderprobe   -> ok
+   comm=Xorg         -> ret=-1 errno=95
+   comm=X           -> errno=95
+   comm=Xtigervnc    -> errno=95
+   comm=mmv207probe  -> ok
+   comm=xorg / Yorg / org / ABC / WXorg -> ok
+   ```
+
+   谓词收敛到 **`comm[0] == 'X'`**。
+
+4. 反汇编 `drm.ko` 的 `<drm_setclientcap>` 拿到铁证：
+
+   ```
+   21a28: ldrb w3, [x0, #2256]     ; current->comm[0]
+   21a30: cmp  w3, #0x58           ; 'X'
+   21a34: b.eq 21b24               ; -> 拒绝分支
+   21b24: cmp  x0, #0x1            ; if (value == 1)
+   21b28: b.ne 21a38               ;   否则正常处理
+   21b2c: bl   _printk             ; "broken atomic modeset userspace detected,
+                                   ;  disabling atomic"
+   21b4c: mov  w0, #0xffffffa1     ; return -EOPNOTSUPP (-95)
+   ```
+
+   即：**只要进程名以 `X` 开头并请求开启 ATOMIC cap，内核无条件 printk +
+   返回 `-EOPNOTSUPP`**。这是整机厂商给这个内核打的补丁，不是上游行为，
+   `/sys/module/drm/parameters/` 下没有任何开关。
+
+#### 后果链
+
+内核只向持有 `DRM_CLIENT_CAP_ATOMIC` 的客户端暴露 `DRM_MODE_PROP_ATOMIC`
+属性 ⇒ `drmModeObjectGetProperties()` 拿不到 `FB_ID` / `CRTC_ID` /
+`SRC_*` / `CRTC_*`（实测只有 `type` 和 `IN_FORMATS` 两个）⇒
+`drmmode_crtc_create_planes()` 认领 overlay plane 时拷进
+`props_overlay_plane[]` 的 `prop_id` 全是 0 ⇒ `overlay_plane_add_prop()` 首行
+`if (!info->prop_id) return -1;` 命中 ⇒ `drmmode_overlay_plane_set()` 必失败。
+
+顺带记录：`DRM_CLIENT_CAP_UNIVERSAL_PLANES` **不受**这条黑名单影响（`comm=Xorg`
+下仍 ret=0，`planes` 从 2 变 6）；`ASPECT_RATIO` 也正常；
+`WRITEBACK_CONNECTORS` 返回 EINVAL（内核不支持）。
+
+#### 解法：改用 legacy `drmModeSetPlane`
+
+`DRM_IOCTL_MODE_SETPLANE` 走的是 `plane->funcs->update_plane`，由**内核自己**
+构造 atomic state，不需要客户端持有 atomic cap（KMD 侧就是
+`drm_atomic_helper_update_plane`，见 `src/kernel-6.6/dc/mwv207_va.c`）。所以：
+
+- `drmmode_overlay_plane_set()` 改成单次
+  `drmModeSetPlane(fd, plane_id, crtc_id, fb_id, 0, x, y, w, h, 0, 0, w<<16, h<<16)`；
+- `drmmode_overlay_plane_disable()` 改成
+  `drmModeSetPlane(fd, plane_id, 0, 0, 0, 0,0,0,0, 0,0,0,0)`；
+- `overlay_plane_add_prop()` 与整套 `drmModeAtomic*` 全部删除；
+- `driver.c` 只保留 `DRM_CLIENT_CAP_UNIVERSAL_PLANES`（完整枚举用），
+  `ms->atomic_modeset` 语义不动 —— 主扫描仍是 legacy `drmModePageFlip`。
+
+#### 第二个缺陷：被 WM 重挂的窗口一律被拒
+
+`check_overlay` 原本要求 `window->parent == screen->root`。但 kwin 会把所有
+普通应用窗口 reparent 进 frame window（实测
+`0x1c0008b 700x500+1+41` 内嵌 `0x4600001 700x500+0+0`），于是零拷贝只能服务
+override-redirect 窗口，真实应用一个都命中不了。
+
+该条件没有必要：`window->clipList` 是绝对屏幕坐标，且已被所有祖先和堆叠在
+上方的兄弟窗口削减过，因此原有的「`clipList` 等于窗口矩形」判据本身就是
+「没有任何东西盖住它」的完整保证，与窗口在树里的深度无关。
+`window->drawable.x/y` 同样是绝对屏幕坐标（`dix/window.c` 的
+`ConfigureWindow` 用 `pWin->drawable.x - pParent->drawable.x - bw` 反推相对值）。
+
+于是删掉 bit4 判据，并把坐标改成**相对 CRTC**：
+
+```c
+crtc_x = window->drawable.x - xf86_crtc->x;
+crtc_y = window->drawable.y - xf86_crtc->y;
+```
+
+这是一处真实的旧 bug：WIN0 的 `CRTC_X/Y` 是相对 CRTC 原点的，原来直接传了
+绝对屏幕坐标；单 CRTC 且原点在 (0,0) 时看不出来，双 CRTC 或 CRTC 不在原点
+就会把窗口画到错误位置。判据 8 与 9 也一并用相对坐标。
+
+#### 复现与自检命令
+
+```bash
+# 1) 确认 overlay plane 被认领
+sudo grep "using overlay plane" /var/log/Xorg.*.log
+
+# 2) 确认 cap 黑名单是否存在（返回 -1/95 就是被拦）
+cat > /tmp/ck.c <<'EOF'
+#include <stdio.h>
+#include <xf86drm.h>
+#include <sys/prctl.h>
+int main(void){int fd=open("/dev/dri/card0",2);int r;
+ prctl(PR_SET_NAME,"Xorg",0,0,0); r=drmSetClientCap(fd,DRM_CLIENT_CAP_ATOMIC,1);
+ printf("as Xorg: ret=%d errno=%d\n",r,errno);
+ prctl(PR_SET_NAME,"probe",0,0,0); r=drmSetClientCap(fd,DRM_CLIENT_CAP_ATOMIC,1);
+ printf("as probe: ret=%d errno=%d\n",r,errno); return 0;}
+EOF
+gcc -O1 -I/usr/include/libdrm -o /tmp/ck /tmp/ck.c -ldrm && sudo /tmp/ck
+#   预期: as Xorg: ret=-1 errno=95 / as probe: ret=0 errno=0
+
+# 3) 确认平面真的在扫描输出（客户端跑着时采样）
+sudo grep -A7 "plane\[35\]" /sys/kernel/debug/dri/0/state
+#   要看到 crtc=crtc_0 与 fb=<非0>，crtc=(null)/fb=0 就是没生效
+```
+
+#### 排查纪律（血泪）
+
+- **`Xorg :9` 不能用来做隔离验证**：会抢 VT（日志出现
+  `AIGLX: Suspending AIGLX clients for VT switch`），GL 客户端随后卡死在
+  `glXChooseVisual`。要看真实效果就在 lightdm 起的那个 display 上测。
+- lightdm 每次 restart 的 display 编号会变（见过 `:0`/`:2`/`:3`/`:4`/`:5`），
+  **每次先 `pgrep -af "Xorg -background"` 确认**，日志是
+  `/var/log/Xorg.<n>.log`。
+- `pkill -f "Xorg :9"` 会匹配到执行它的 shell 自身命令行把会话杀掉，必须放进
+  脚本文件里跑。
+- C 注释里**绝不能出现 `*/` 组合**：写 `SRC_*/CRTC_*` 会让注释提前闭合，
+  后面的中文被当代码，报 `error: stray '\343' in program`。
