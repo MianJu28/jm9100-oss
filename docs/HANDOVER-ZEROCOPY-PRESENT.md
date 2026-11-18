@@ -803,3 +803,85 @@ sudo grep -A7 "plane\[35\]" /sys/kernel/debug/dri/0/state
   脚本文件里跑。
 - C 注释里**绝不能出现 `*/` 组合**：写 `SRC_*/CRTC_*` 会让注释提前闭合，
   后面的中文被当代码，报 `error: stray '\343' in program`。
+
+### 11.10 异步零拷贝的边界：提交槽语义、EBUSY 熔断修复与 100Hz 上限（2026-11-18）
+
+这一节记录"能不能让 overlay 不受刷新率限制"的完整结论，避免以后重复走这两条死路。
+
+#### 11.10.1 内核提交槽语义（`ref/kernel-5.10/drivers/gpu/drm/`）
+
+`drm_atomic_helper_setup_commit()` 给每个 CRTC 维护一个 `drm_crtc_commit`，
+其 `flip_done` completion 只能由两条路径完成：
+
+1. CRTC 的 vblank 事件真正送达客户端（`drm_crtc_send_vblank_event()` →
+   `send_vblank_event()` → `drm_send_event_timestamp_locked()` →
+   `complete_all(e->completion)`），而这要求本次 commit 在
+   `new_crtc_state->event` 上挂了 `drm_pending_vblank_event`；
+2. `new_crtc_state->no_vblank` 为真时，`drm_atomic_helper_fake_vblank()`
+   在 commit 内部同步送出事件。
+
+CRTC 循环里 `if (!new_crtc_state->event) { commit->event = kzalloc(...); ... }`
+会自动补一个 event，但**只有当本次提交带 `DRM_MODE_PAGE_FLIP_EVENT`（或
+out-fence）时，`drm_atomic_uapi.c` 才会把它变成"会送达的 vblank 事件"**。
+同时 `drm_atomic_uapi.c` 明确拒绝"没有 CRTC 却要 PAGE_FLIP_EVENT"。
+
+⇒ **plane-only 且不带 PAGE_FLIP_EVENT 的 atomic commit，`flip_done` 永不完成。**
+下一次 NONBLOCK 提交在 `setup_commit()` 里撞到
+`!try_wait_for_completion(&old_crtc_state->commit->flip_done)`，直接返回 `-EBUSY`。
+第一帧之后就再也没有提交能落地。
+
+实测（`:10`，`drm.debug=0x10` + debugfs 采样）：客户端的 `fb` 恒为 61 不再变化，
+`dmesg` 里 `PLANE:35` 提交为 0 条，X 日志 `still busy with the previous commit`
+刷了 113 条，tracepoint `drm_vblank_event_delivered` 只有 10 条且全部属于
+Xorg 的 cursor/pageflip 与 kwin —— **没有一条来自 overlay 提交**。
+`/tmp/vb.c` 探针确认 crtc0/1 的 vblank 间隔 9.996–10.000 ms，硬件与中断正常。
+
+#### 11.10.2 结论：100Hz 是 KMS 的 vsync 语义，不是 bug
+
+- legacy `drmModeSetPlane` → `__setplane_atomic()` → `plane->funcs->update_plane`
+  → `drm_atomic_helper_update_plane()` → **阻塞** `drm_atomic_commit()`；
+- `drmModePageFlip` → `drm_atomic_helper_page_flip()` →
+  **非阻塞** `drm_atomic_nonblocking_commit()`，只把 `commit_tail` 丢进
+  `system_unbound_wq`；
+- 但无论阻塞与否，**一个 CRTC 每个 vblank 只能容纳一次成功提交**。改成
+  NONBLOCK 只让客户端不再被 ioctl 阻塞，实际上屏速率仍是面板刷新率
+  （`xrandr` 报 `1920x1080 100.00*`），多出的帧被丢弃。
+
+所以"零拷贝 + 不受刷新率限制"在这个 KMS 上不可能同时成立，除非改 KMD
+让 CRTC 设 `no_vblank`（这是给虚拟/无扫描输出 CRTC 用的，真面板不适用）。
+
+厂商栈 5982 FPS 的来源是**拷贝路径**：非合成桌面（无 `_NET_WM_CM_S0`）下窗口
+直接画进 screen pixmap，全程不产生 KMS commit，因此没有刷新率上限；它的
+`async_page_flip=true` / `FLIP_ASYNC` 只作用于 primary plane，窗口态内容用不上。
+
+#### 11.10.3 必须修的 bug：EBUSY 曾经触发永久熔断
+
+修 `overlay_plane_set()` 之前，`present.c` 把任何非零返回都计入
+`overlay_set_fails`，连续 3 次就置 `overlay_disabled = TRUE`。
+而关窗口时上一帧提交几乎必然还没过 vblank ⇒ **关一个窗口就永久废掉整个
+server generation 的 zero-copy 通路**。
+
+修复（提交 `5769a40`）：
+
+- `present.c`：`errno == EBUSY` 只累加新字段 `overlay_busy` 并返回 FALSE 让路，
+  不参与熔断判定；提交成功时把 `overlay_set_fails` 清零（只有连续硬失败才累计）。
+- `drmmode_display.c`：EBUSY 走 `X_INFO` 的 "plane %u is still busy" 分支，
+  其它错误才是 `X_ERROR`，避免日志风暴。
+- `driver.h` / `driver.c`：新增 `overlay_busy` 并打印在 Status 行
+  （`overlay present: flips=%u disables=%u busy=%u`）。
+
+验收：连续开关 10 轮（managed / override-redirect 交替），
+`failed to point the plane`、`disabling the zero-copy path`、`SetPlane failed`、
+`atomic commit failed` 全部为 **0**，`(EE)` 为 0；debugfs 里 `plane[35]` 仍在
+`crtc_0` 上随帧在 `fb=58`/`fb=60` 之间翻转；
+`tools/verify-overlay-present.sh` → **PASS=4 FAIL=0**。
+
+#### 11.10.4 当前取舍
+
+保留 legacy `drmModeSetPlane` 阻塞版作为落地路径：overlay 真实生效、稳定、
+无熔断、无日志风暴，代价是窗口态 present 被限速在 100Hz。对"窗口内容零拷贝
+上屏"这个目标而言这是正确的取舍——它消除了整帧 memcpy，而不是提高了帧率上限。
+
+若将来必须突破 100Hz，需要走 KMD 侧：让 overlay 提交复用 primary 的 page
+flip 事件（每次提交带 `DRM_MODE_PAGE_FLIP_EVENT` 并由 DDX 自己回收事件），
+或给该 CRTC 引入 `no_vblank` 语义。两条路都要改内核，且会牺牲撕裂安全。
