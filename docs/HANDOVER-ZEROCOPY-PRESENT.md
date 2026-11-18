@@ -470,6 +470,16 @@ C2 线性翻转（+21–22%）与 glamor blit 快路径（+57%），二者均已
   `-Dglx=false` 编出来的 Xorg 没有该符号，GLX 会整体不可用。
 - `-Dglx=true` 要 `dri.pc`，而 mesa 24 起不再提供 ⇒ 脚本在 `/tmp/pkgconfig/dri.pc`
   造一个最小 shim（只为取 `dridriverdir` 与链接 `dl`）。
+- **模块搜索路径必须显式覆盖（2026-11-18 事故根因）**：`meson.build:291` 是
+  `module_dir = join_paths(libdir, module_dir)`，`include/meson.build:370` 再拼 prefix
+  得到 `DEFAULT_MODULE_PATH`。构建用 `--libdir=lib/aarch64-linux-gnu` 却不覆盖
+  `module_dir` 时，默认路径会变成 `/usr/lib/aarch64-linux-gnu/xorg/modules`（不存在），
+  自编核心一启动就所有模块 `couldn't open module` → `No drivers available` →
+  `no screens found`。系统包把模块装在 `/usr/lib/xorg/modules`，所以脚本现在固定传
+  `-Dmodule_dir=/usr/lib/xorg/modules`（绝对路径在 `join_paths` 里直接胜出；
+  注意写成 `/xorg/modules` 会得到 `/xorg/modules`，仍然错）。
+  校验一行即可：`/usr/lib/xorg/Xorg -showDefaultModulePath`（输出走 stderr，
+  必须 `2>&1` 才是有效读取）。详见 11.8。
 - 符号面核对：我们的 Xorg 导出 1947 个符号、系统 2008 个，差的 62 个**全是 DRI1**
   （`DRICreateContext` 等）；逐个 `nm` 检查已装模块，**没有任何模块依赖它们**。
 - DDX 模块 dlopen 验证（先 `dlopen libxorgserver.so RTLD_GLOBAL` 再 `dlopen` 模块）：
@@ -575,3 +585,53 @@ DDX 侧加了两个计数器，X 退出时（`CloseScreen`）打印
 预期收益：窗口态 present 从 0.49 ms（glamor blit 拷贝）降到 0.1 ms 量级；
 glmark2 build 从 1477 FPS 向离屏基线 5396 FPS 靠近（厂商窗口态 5982 FPS
 ⇒ 差距从 2.87× 收窄到约 1.11×）。
+
+### 11.8 事故复盘：自编核心把模块路径编错导致 X 全挂（2026-11-18）
+
+**现象**：13:14 装上自编 Xorg 后，13:48 手动 `systemctl restart lightdm`，桌面再也起不来。
+lightdm 无限 `activating (auto-restart) (Result: exit-code)`，没有 Xorg 进程。
+
+**根因**：自编核心 `DEFAULT_MODULE_PATH=/usr/lib/aarch64-linux-gnu/xorg/modules`，
+而系统模块全在 `/usr/lib/xorg/modules`，该目录不存在。`/var/log/Xorg.0.log` 表现为：
+
+```
+(==) ModulePath set to "/usr/lib/aarch64-linux-gnu/xorg/modules"
+(WW) Warning, couldn't open module mwv207oss
+(WW) Warning, couldn't open module modesetting
+(WW) Warning, couldn't open module fbdev
+(EE) No drivers available.
+Fatal server error: (EE) no screens found(EE)
+```
+
+`build-glx/include/xorg-config.h:43` 与 `Xorg -showDefaultModulePath` 均可见。
+`dpkg -V xserver-xorg-core` 只报 `??5?????? /usr/lib/xorg/Xorg` 与
+`/usr/lib/xorg/modules/libglamoregl.so` 两个文件被替换。
+
+**为什么没早发现**：装核心前后都没校验 `DEFAULT_MODULE_PATH`；X 重启会杀掉 pty 会话，
+所以"装完不重启"的窗口期里错误是隐形的。
+
+**验证方法（不碰在跑的 X）**：另起一个 display 探针，退出码 124 = 被 timeout 杀 =
+服务正常，说明驱动与模块路径都对：
+
+```bash
+sudo timeout 25 /usr/lib/xorg/Xorg :9 -logfile /tmp/xorg-probe.log -noreset
+# 日志里应看到 loader 从正确路径加载 mwv207oss_drv.so
+```
+
+**修法**（已落地，提交 `25cb14e`）：给构建加 `-Dmodule_dir=/usr/lib/xorg/modules`
+重编核心并重装。`tools/build-xddx.sh` 现在会在
+1) 配置阶段 `check_module_dir()` 自动纠正 `xorg-config.h` 里的默认路径；
+2) `do_install()` 装核心**前**用 `core_module_path()` 强制校验，不对直接 `die`；
+3) `do_status()` 打印该路径并标出是否正确。
+
+**应急回滚**（保留此路径，下次还能用）：`--rollback` 会从
+`/usr/lib/xorg/Xorg.mwv207-bak`（系统原件，md5 与 dpkg md5sums 一致）恢复核心，
+并删掉 `10-mwv207-oss.conf` 让 X 回到 modesetting。
+
+**修好后的实测**（同机 1920×1080，`vblank_mode=0`）：
+`verify-overlay-present.sh` PASS=3 FAIL=0；800×600 窗口态 clear+swap
+**0.265 ms/帧（3772.6 FPS）**，低于拷贝路径基线 ≈0.49ms 与 0.30ms 判据；
+glmark2 `build` 2068 FPS（拷贝路径参考 ≈1477，厂商栈 ≈5982）。
+日志确认 `crtc 0: using overlay plane 35` / `crtc 1: using overlay plane 42`，
+`glamor X acceleration enabled on MWV207`，`DRI driver: mwv207`，GLX/DRI3/Present 均就绪。
+
