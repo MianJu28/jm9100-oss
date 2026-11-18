@@ -111,6 +111,18 @@ static void mwv207_atomic_commit_tail(struct drm_atomic_state *old_state)
 	drm_atomic_helper_commit_planes(dev, old_state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, old_state);
 
+	/*
+	 * 纯 overlay 提交（见 mwv207_crtc_atomic_check 里对 no_vblank 的设置）
+	 * 不涉及主扫描面的换帧，没有"等硬件把新帧翻上去"这回事，所以这里把
+	 * vblank 事件就地送掉、立刻完成 commit->flip_done。
+	 *
+	 * 这一步必须排在 mwv207_atomic_prepare_vblank() 之前：后者会把
+	 * crtc->state->event 搬进 va->event 并把 state 里的置 NULL，一旦它先跑，
+	 * fake_vblank 就没事件可发，flip_done 永远不完成，下一次非阻塞提交
+	 * 就会永久 -EBUSY（这正是之前 overlay 退化到拷贝路径的原因）。
+	 */
+	drm_atomic_helper_fake_vblank(old_state);
+
 	mwv207_atomic_prepare_vblank(dev, old_state);
 
 	drm_atomic_helper_commit_hw_done(old_state);

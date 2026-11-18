@@ -630,10 +630,53 @@ static int mwv207_crtc_atomic_check(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
+	struct drm_plane_state *old_plane_state, *new_plane_state;
+	struct drm_plane *plane;
+	bool primary_changed = false;
+	int i;
 
 	if (crtc_state->gamma_lut &&
 	    drm_color_lut_size(crtc_state->gamma_lut) != 256)
 		return -EINVAL;
+
+	/*
+	 * 让"只改 overlay 平面"的提交走 no_vblank 快速路径。
+	 *
+	 * 背景：DRM 的提交槽是按 CRTC 记的，commit->flip_done 只有两种机会完成
+	 * —— CRTC 的 vblank 事件真正送达，或者 crtc_state->no_vblank 让
+	 * drm_atomic_helper_fake_vblank() 就地送掉。非阻塞提交（
+	 * DRM_MODE_ATOMIC_NONBLOCK）在 DRM 里是"不把 commit_tail 丢 workqueue"
+	 * 的前置条件，但 setup_commit() 仍会检查上一次提交的 flip_done 有没有
+	 * 完成，没完成就 -EBUSY。overlay 用户态提交不带
+	 * DRM_MODE_PAGE_FLIP_EVENT（那是 page flip 专用），于是 flip_done 永远
+	 * 不会被完成，第二帧起每次都 -EBUSY，overlay 静默退化到整帧拷贝。
+	 *
+	 * 这里只在两种情况下打开 no_vblank：
+	 *   1) 本次提交不改变显示模式（没有 modeset）；
+	 *   2) 主平面没有变化，即屏幕上正在扫描的那块缓冲不变。
+	 * 满足这两条时，硬件上没有"换帧"这件事发生（overlay 的 WIN0 窗口是在
+	 * 同一块扫描面之上叠加），所以立刻回执是诚实的；主平面一旦变动仍然走
+	 * 正常 vblank 路径，保留 page flip 的免撕裂语义。
+	 */
+	if (drm_atomic_crtc_needs_modeset(crtc_state))
+		return 0;
+
+	/*
+	 * 用 old/new 两边的 crtc 都判一次：主平面被从本 CRTC 摘下来（crtc 变
+	 * NULL）的提交同样会改变扫描源，绝不能当成"扫描面没动"。
+	 */
+	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
+		if (plane->type != DRM_PLANE_TYPE_PRIMARY)
+			continue;
+		if (old_plane_state->crtc == crtc || new_plane_state->crtc == crtc) {
+			primary_changed = true;
+			break;
+		}
+	}
+
+	if (!primary_changed)
+		crtc_state->no_vblank = true;
+
 	return 0;
 }
 

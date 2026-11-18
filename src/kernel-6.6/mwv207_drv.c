@@ -421,18 +421,28 @@ static int mwv207_pci_probe(struct pci_dev *pdev,
 	ret = drm_dev_register(&jdev->base, 0);
 	if (ret)
 		goto err_kms;
+	/*
+	 * FIX(jm9100-oss,fbdev-double-reg): 这里原本是两条互相独立的 #if。
+	 *
+	 * 第一条在 <6.13 上调 mwv207_fbdev_init()，它自己会
+	 * drm_client_init()+drm_client_register() 注册一个 "fbdev" 客户端；
+	 * 紧接着第二条又在 6.6 上落到 else 分支，再
+	 * drm_fbdev_generic_setup() 注册第二个 "fbdev" 客户端。
+	 *
+	 * 后果：一个 "fbdev" 内核内部客户端各占一个模块引用，停掉 Xorg
+	 * （/dev/dri 已无人持有时）refcnt 仍恒为 2，于是 modprobe -r mwv207
+	 * 永远报 "Module mwv207 is in use"，KMD 无法热切换，只能重启。
+	 * /sys/kernel/debug/dri/0/internal_clients 里出现两行 fbdev 即是证据。
+	 *
+	 * 改成互斥：<6.13 用本驱动自己的 fbdev 实现（它会真正注册 client），
+	 * >=6.13 才交给内核的 drm_client_setup()。
+	 */
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
 	ret = mwv207_fbdev_init(jdev);
 	if (ret)
 		goto err_drm;
-#endif
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
-	drm_client_setup(&jdev->base, NULL);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
-	drm_fbdev_ttm_setup(&jdev->base, 32);
 #else
-	drm_fbdev_generic_setup(&jdev->base, 32);
+	drm_client_setup(&jdev->base, NULL);
 #endif
 
 	return 0;
