@@ -1677,3 +1677,28 @@ Xorg 日志印证 finish 模式被 overlay 判据拒绝：`overlay: not used (wi
   把默认路径改成拷贝即可拿到确定的 25×，风险最低（OverlayEnable 已经支持切换）。
 
 
+
+
+#### 11.21 公平对照（同显示速率）推翻「overlay 慢 25×」：按系统 CPU 口径 overlay 反而更省
+
+§11.20.5 的 frame-end 天然 A/B（default 199 FPS vs finish 5150 FPS）是**客户端 benchmark 口径的假象**：两条路径实际上屏率都是面板的 100 FPS，拷贝路径那 5150 FPS 里约 50× 是最终被覆盖丢弃的冗余帧，并不产生真实显示收益。这与 §11.19 那次「5982 FPS」是同一类口径错误（拿被异步 swap 放大的客户端 FPS 当系统收益）。
+
+## 11.21.1 方法（单变量 A/B，固定在同一显示速率）
+- 探针 `/tmp/fairbench.c`：固定时长 GLX clear+swap，`CLOCK_PROCESS_CPUTIME_ID` 量客户端 CPU，`CLOCK_MONOTONIC` 量 wall；第 5 参 `target_fps` 用 `nanosleep` 把 swap 节拍限到指定速率（落后时跳过槽位避免 catch-up）。
+- 驱动脚本 `/tmp/fairA.sh`：单变量只切 `OverlayEnable`（`/etc/X11/xorg.conf.d/99-overlay-off.conf`），两路都跑 `target_fps=100`（=面板上限）、同样的 800×600、600 帧、充分 settle 20s 后各测 4 次。
+- Xorg CPU 用 `/proc/<pid>/schedstat` 第 1 字段（纳秒级），**绝不用 `/proc/<pid>/stat` 的 10ms tick**（§11.15 已证明 tick 对比是噪声）。每次减掉空载基线（约 5–11 ms/6s）。
+- overlay 是否真命中用 debugfs `/sys/kernel/debug/dri/0/state` 的 `plane[35]:` 段判 `crtc=crtc_` 且 `fb>=1`（awk 必须用 `index($0,"plane[35]:")==1`，`$0 ~ "^plane[35]:"` 因方括号是字符类永远匹配不到）。
+
+## 11.21.2 结果（800×600 @100 FPS，settle 后 4 次重复）
+| 路径 | Xorg CPU/帧 | 客户端 CPU/帧 | overlay 命中 | 上屏 FPS |
+|---|---|---|---|---|
+| overlay ON（零拷贝） | **95 / 99 / 95 / 95 µs** | ~46–52 µs | 13/13 | 100.2 |
+| overlay OFF（拷贝） | **142 / 142 / 167 / 128 µs** | ~46–50 µs | 0/13 | 100.2 |
+其他尺寸 @100fps 单次同样是拷贝更费 Xorg CPU：400×300 overlay 102 vs copy 156 µs；1280×720 overlay 100 vs copy 122 µs。
+unthrottled 参考：overlay ON 800×600 200 FPS 时 Xorg ~180 µs/帧、客户端 ~107 µs/帧（速率翻倍开销近似线性）。
+
+## 11.21.3 结论与决策
+- **按系统总 CPU 口径，overlay 是更优路径**：同显示速率下 Xorg CPU 比拷贝低约 25–40%，客户端 CPU 相当。此前「overlay 比拷贝慢 25×」以及更早「拷贝路径要撞带宽上限、厂商必然零拷贝（§11.17，已证伪）」都属于口径错误。
+- **不把默认路径改成拷贝**。`OverlayEnable`（默认 true）仍保留，供带宽受限/低端场景按需关闭。
+- 真正的性能瓶颈不是 CPU 而是「一个 CRTC 每 vblank 只能提交一次」的 KMS 语义：它把单客户端钉在 2× 刷新率，多客户端并发总吞吐可达 930 FPS（§11.12），服务端仍有余量。若要突破单客户端上限需 KMD 侧 `.atomic_async_check`/`.atomic_async_update`，风险与工程量高，暂不做。
+- 现场已恢复 overlay ON 默认（删除 99-overlay-off.conf 并重启 lightdm），`verify-overlay-present.sh` = PASS=4 FAIL=0。
