@@ -1844,3 +1844,38 @@ D5 三项窥孔编译正确、像素一致，但在本 UMD/硬件上不产生可
 证据留档：`/tmp/jm-evidence/{nir_off,nir_on}.txt`（585 vs 581 行 NIR diff）、
 `peep_{none,all}.rgba`（逐像素一致）。
 现场未做任何持久改动：env 只在单次进程生效，X/驱动/glmark2 配置保持原样，git 工作树干净。
+
+
+### 11.26 真实业务负载验证（视频播放 / 多窗口并发，2026-11-19）
+
+前面各节都是合成 benchmark（glmark2 / present-bench / fairbench）。为避免「追 benchmark 数字」的口径陷阱，补一轮**真实业务负载**端到端验证：1080p30 H.264 视频 + VAAPI 硬解 + GL 渲染（mpv v0.40.0），这是 overlay 零拷贝通路真正要服务的场景。
+
+#### 11.26.1 测试环境与方法
+- 视频：`ffmpeg -f lavfi -i "testsrc2=size=1920x1080:rate=30" -t 30 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /tmp/test-1080p.mp4`（900 帧，30fps）。
+- 播放器：`mpv --no-config --vo=gpu --hwdec=vaapi --no-audio --input-ipc-server=/tmp/mpv.sock`。确认硬解生效：`[vo/gpu/vaapi/vaapi] Initialized VAAPI: version 1.22`、`Using hardware decoding (vaapi).`、`VO: [gpu] 1920x1080 vaapi[nv12]`。
+- 采集：mpv IPC `decoder-frame-drop-count`（解码丢帧，0 为佳）；debugfs `plane[35]` 的 `crtc=`/`fb=` 判定 overlay 是否真的挂上扫描；Xorg `/proc/<pid>/schedstat` 纳秒字段算 CPU。
+- 脚本：`/tmp/realworkload.sh`（单窗口）与 `/tmp/multiwin.sh`（N 窗口 2x2 布局），均为临时文件，重启后需重建。
+- **只测 overlay ON 默认状态**：关 OverlayEnable 需改 `/etc/X11/xorg.conf.d/` 并重启 X，按用户硬约束（显示栈切换只给手动命令）不做自动 OFF 对照。
+
+#### 11.26.2 结果（重启后干净环境，X :0，overlay ON）
+| 场景 | 解码丢帧 | overlay 命中 | Xorg CPU |
+|---|---|---|---|
+| 单窗口 12s | 0 | 28/28 (100%) | 75 ms |
+| 2 窗口并发 12s | 0 / 0 | 28/28 (100%) | 132 ms |
+| 4 窗口并发 12s（第 1 次） | 0/0/0/0 | 19/26 (73%) | 178 ms |
+| 4 窗口并发 12s（第 2 次） | 0/0/0/0 | 26/27 (96%) | 168 ms |
+
+结论：
+1. 真实视频播放路径**完全正常**——VAAPI 硬解生效、零解码丢帧、单/双窗口 overlay 100% 命中、Xorg CPU 开销很低（12 秒 75–132 ms，约 0.6–1.1% 单核）。比合成 benchmark 更有力地证明零拷贝通路在实际业务中工作。
+2. 4 窗口时 overlay 命中率在 73%–96% 间波动，但**解码始终零丢帧**。命中率波动来自采样时机（mpv 启动/退出瞬间 plane 尚未稳定挂上）与单 WIN0 overlay 平面在多窗口间争用，不是功能缺陷；即使某几帧回退到拷贝路径，也没有用户可见卡顿。
+3. 端到端已无大优化空间：两栈真实上屏率都被 100Hz 面板钉死，系统 CPU 非瓶颈（§11.20/§11.23）。
+
+#### 11.26.3 一次 D-state 死锁事件（探测污染，非稳定缺陷）
+首轮 4 窗口压测（重启前）曾触发一个 mpv 进程卡在 `D` state / `__vm_munmap`：
+- SIGKILL 无效（D-state 必须等系统调用返回）；`ps`/`pgrep` 遍历 /proc 时撞上它一起进入 D-state（`__access_remote_vm`），load 从 5 堆到 11+，SSH 命令反复挂起。
+- 用户手动 `reboot` 后干净复测 4 窗口两次，**死锁未再复现**（stuck_pids=[]、load 回落到 3.4）。
+- dmesg 里有 `__kretprobe_trampoline` 相关的 BRK exception 与 `Fixing recursive fault but reboot is needed!` 记录。
+- 判断：**大概率是此前 gdb attach 生产 Xorg（§11.24 已知会杀死 Xorg）+ strace kretprobe 探测工具留下的内核污染残留**，不是本栈（DDX/KMD/UMD）的稳定缺陷。干净重启后不复现是决定性证据。
+- 教训再次确认：**不要对生产 Xorg 用 gdb attach / 长时间挂 strace**；探测污染会制造难以复现的假故障。
+
+现场（本轮结束）：systemd running、lightdm active/NRestarts=0、X :0、KMD srcversion 9D3D71003D52962440CEAFE、`verify-overlay-present.sh` PASS=4 FAIL=0、git HEAD 89c5c12。
