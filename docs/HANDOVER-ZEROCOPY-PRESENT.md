@@ -1770,3 +1770,32 @@ Xorg 日志确认 `glamor X acceleration enabled on MWV207`，`verify-overlay-pr
 - 也不改变 §11.19/§11.20/§11.22：追 glxgears/客户端 benchmark FPS 是口径陷阱、KMD async 是负优化——这些都成立。
 - 这反而印证了 §11.18 的结构性判断：拷贝路径的每帧两次全帧搬运（平铺→线性影子 + glamor→屏幕）中，第二次的成本高度依赖 glamor 实现——blit 快路径正是针对它，收益 ~35%。
 - 现场已恢复：patched glamor 在位、99-overlay-off.conf 已删、overlay ON 默认、`verify-overlay-present.sh` PASS=4 FAIL=0、X 在 `:0`（自编核心 `91ee2d4b…`）。
+
+### 11.24 CRTC_GET_SEQUENCE 轮询削减调查：19–28 次/帧是 strace 采样假象，实际无需补丁
+
+背景：§11.16 用 `strace -e trace=ioctl -T` 4 秒采样得出「overlay 每帧约 19–28 次 `DRM_IOCTL_CRTC_GET_SEQUENCE`」，把它列为可削的、低风险的固定开销。用户 m04470 要求做这一项削减。动手前用**计数**（`strace -f -c` / 逐行 grep）重新核验，结论是该数字不成立，故不写补丁。
+
+#### 11.24.1 真实的调用来源（只读源码追踪）
+- `src/xddx-mwv207/vblank.c:224 mwx_get_kernel_ust_msc()` 是唯一发 `drmCrtcGetSequence` 的地方；`static`（被内联进 `mwx_get_crtc_ust_msc`）。
+- 它的调用者：`dri2.c:363/732/871`（DRI2 get_msc/wait_msc/queue_swap）、`present.c:71 mwx_present_get_ust_msc`（挂到 `info->get_ust_msc` 钩子）。
+- xserver 侧（21.1.16 `present/present_scmd.c`）每帧只在 `present_scmd_pixmap():708` 调一次 `present_get_ust_msc`，另有 `present_re_execute():237`、`present_scmd_update_window_crtc():659` 两个**异常/换 CRTC 路径**才调。正常稳态下每帧 1 次。
+
+#### 11.24.2 计数复测（400x300，Xorg pid 534708，display :1）
+| 场景 | FAIR fps | CRTC_GET_SEQUENCE | MODE_ATOMIC | ADDFB2 | RMFB | CRTC_QUEUE_SEQUENCE |
+|---|---|---|---|---|---|---|
+| fairbench 限 100fps（4s） | 100.2 | **433**（≈1.08/帧） | 402 | 401 | 401 | 425 |
+| fairbench 不限速（4s） | 200.7 | **840**（≈1.04/帧） | 404 | 403 | 403 | 1231 |
+| glmark2 build（6s） | — | 1139 | 1086 | 712 | 712 | 617 |
+- 限 100fps 与不限速下，`CRTC_GET_SEQUENCE` 都稳定在**约 1 次/帧**，与 `MODE_ATOMIC`/`ADDFB2` 一一对应。
+- glmark2 场景的 1139 次也要结合它的 1086 次 `MODE_ATOMIC` 看：仍约 1 次/帧，不是每帧 19–28 次。
+
+#### 11.24.3 为什么 §11.16 会得到 19–28 次/帧
+- §11.16 的采样窗口里叠了并发的其它 present 事件：早期无节流的 glmark2/glxgears/bench 会为每帧排多个 vblank（`-T` 输出里 `CRTC_QUEUE_SEQUENCE` 与 `CRTC_GET_SEQUENCE` 交织），且当时 `present_re_execute()` 在 flip_ready 时会额外取一次 msc。
+- 更关键的是：`strace -T` 记录的是**每次 ioctl 的耗时**（ATOMIC med 3.968ms 的等待型），不能用来推断**调用次数占比**；把 4 秒内 16875 次 GET_SEQUENCE 除以某个「帧数」得到的比值，对帧数的口径（实际提交 401 vs 客户端 fire-and-forget 数千次）高度敏感。用计数法（`strace -c`/逐行 grep）复测才是正确口径。
+
+#### 11.24.4 结论
+- **没有冗余轮询可削**：稳态每帧 1 次 `drmCrtcGetSequence`，是所有 present 实现的正常开销（用来把 kernel msc 映射到 crtc msc）。写削减补丁只会破坏 msc 计算的正确性，没有收益。
+- 因此本项**不写补丁、不改代码**。§11.16 的「每帧 19–28 次」与 §11.21「overlay 省 25–40%」一样，是被测量口径/未控变量污染的结论；一并作废其「可削固定开销」的推断。
+- overlay 侧剩下唯一可削的是每帧 `ADDFB2`+`RMFB`（401/401，约 22µs/帧），但它有 use-after-free 风险（§11.16），需要完整 pixmap 生命周期回归，且 patched glamor 下 overlay 与拷贝 CPU 已持平（§11.23），收益不改变端到端结论。
+- 现场保持：overlay ON 默认、自编核心 `91ee2d4b…`、patched glamor `6a1c6822…`、`verify-overlay-present.sh` PASS=4 FAIL=0、`systemctl running`。
+
