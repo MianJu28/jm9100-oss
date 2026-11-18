@@ -148,6 +148,7 @@ typedef struct _modesettingRec {
     unsigned overlay_disables;
     unsigned overlay_reject_mask;   /* 每种"不用 overlay"的原因只记一次日志 */
     unsigned overlay_set_fails;     /* 连续失败计数, 超过阈值就彻底停用 */
+    unsigned overlay_busy;          /* 上一帧还占着提交槽而让路的次数(正常背压) */
     Bool overlay_disabled;
 
     /* shadow API */

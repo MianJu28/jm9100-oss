@@ -540,6 +540,17 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
     if (drmmode_overlay_plane_set(xf86_crtc, pixmap,
                                   window->drawable.x - xf86_crtc->x,
                                   window->drawable.y - xf86_crtc->y) != 0) {
+        /* EBUSY is ordinary back pressure: the kernel refuses a new commit
+         * while the previous one still owns the CRTC's commit slot.  It must
+         * not be counted towards disabling the zero-copy path, otherwise
+         * destroying a single window (which always collides with the in-flight
+         * commit) would permanently disable overlay Present for the whole
+         * server generation.
+         */
+        if (errno == EBUSY) {
+            ms->overlay_busy++;
+            return FALSE;
+        }
         if (++ms->overlay_set_fails >= 3) {
             if (!ms->overlay_disabled)
                 xf86DrvMsg(scrn->scrnIndex, X_WARNING,
@@ -552,6 +563,8 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
         return FALSE;
     }
 
+    /* A successful commit breaks the run of consecutive hard failures. */
+    ms->overlay_set_fails = 0;
     ms->overlay_active = TRUE;
     ms->overlay_window = window;
     ms->overlay_flips++;

@@ -550,7 +550,18 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
                           0, 0,
                           (uint32_t)pixmap->drawable.width << 16,
                           (uint32_t)pixmap->drawable.height << 16);
-    if (ret != 0) {
+    if (ret != 0 && errno == EBUSY) {
+        /* The CRTC commit slot is still owned by the previous update.  This is
+         * normal back pressure right after a window is destroyed, not a hard
+         * error, so it is reported once per occurrence at INFO level and
+         * ignored by the caller's failure counter (see present.c).
+         */
+        xf86DrvMsg(drmmode->scrn->scrnIndex, X_INFO,
+                   "overlay: plane %u is still busy with the previous commit, "
+                   "retrying on the next frame\n",
+                   drmmode_crtc->overlay_plane_id);
+        drmModeRmFB(drmmode->fd, fb_id);
+    } else if (ret != 0) {
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
                    "overlay: SetPlane failed (plane %u, fb %u, %dx%d%+d%+d): "
                    "%s\n",
