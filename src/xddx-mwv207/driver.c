@@ -1292,6 +1292,28 @@ PreInit(ScrnInfoPtr pScrn, int flags)
     }
 
     /*
+     * Zero-copy Present no longer needs the atomic client cap: the overlay
+     * plane is driven through the legacy DRM_IOCTL_MODE_SETPLANE path (see
+     * drmmode_overlay_plane_set()), which the kernel services through
+     * plane->funcs->update_plane without asking the client for atomic
+     * privileges.
+     *
+     * We still enable DRM_CLIENT_CAP_UNIVERSAL_PLANES because it is the
+     * documented way to enumerate all planes, and it is not affected by the
+     * vendor's atomic blacklist (which only rejects DRM_CLIENT_CAP_ATOMIC for
+     * processes whose comm[0] == 'X').  It only sets a capability flag and
+     * does not change how the already claimed planes are driven.
+     */
+    if (ms->atomic_modeset_capable) {
+        ret = drmSetClientCap(ms->fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        if (ret != 0) {
+            xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                       "universal plane enumeration is unavailable: %s\n",
+                       strerror(errno));
+        }
+    }
+
+    /*
      * If the driver can do gamma correction, it should call xf86SetGamma() here.
      */
     {

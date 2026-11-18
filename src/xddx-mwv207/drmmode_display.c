@@ -490,25 +490,24 @@ plane_add_props(drmModeAtomicReq *req, xf86CrtcPtr crtc,
 
 /*
  * mwv207 Present 直扫零拷贝：把窗口 pixmap 直接挂到 overlay plane（WIN0）。
- * 与 primary plane 的 flip 不同，这里只改 overlay 平面自身的属性，
+ * 与 primary plane 的 flip 不同，这里只改 overlay 平面自身的位置/地址，
  * 主平面（屏幕 pixmap）保持不动，因此不需要额外一次整帧拷贝。
+ *
+ * 这里刻意使用 legacy 的 drmModeSetPlane()，而不是 atomic 属性提交：
+ *
+ * Deepin 给本机内核（6.6.159-arm64-desktop-hwe）打的补丁在
+ * drm_setclientcap() 里硬编码了黑名单——只要 current->comm[0] == 'X'
+ * 且 value == 1，就 printk("broken atomic modeset userspace detected,
+ * disabling atomic") 并返回 -EOPNOTSUPP。Xorg 的进程名正是 "Xorg"，
+ * 因此它永远拿不到 DRM_CLIENT_CAP_ATOMIC，DRM_MODE_PROP_ATOMIC 属性
+ * （即 FB_ID、CRTC_ID、SRC 与 CRTC 四组矩形属性）也就永远不可见，props_overlay_plane[]
+ * 里的 prop_id 全是 0，drmModeAtomicCommit() 必然失败。
+ *
+ * drmModeSetPlane() 走的是 DRM_IOCTL_MODE_SETPLANE，内核侧直接调用
+ * plane->funcs->update_plane（本 KMD 为 drm_atomic_helper_update_plane），
+ * 由内核自己构造 atomic state，不要求客户端持有 atomic cap，因此是这台
+ * 机器上唯一可用的 overlay 提交通路。
  */
-static int
-overlay_plane_add_prop(drmModeAtomicReq *req,
-                       drmmode_crtc_private_ptr drmmode_crtc,
-                       enum drmmode_plane_property prop, uint64_t val)
-{
-    drmmode_prop_info_ptr info = &drmmode_crtc->props_overlay_plane[prop];
-    int ret;
-
-    if (!info->prop_id)
-        return -1;
-
-    ret = drmModeAtomicAddProperty(req, drmmode_crtc->overlay_plane_id,
-                                   info->prop_id, val);
-    return (ret <= 0) ? -1 : 0;
-}
-
 int
 drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
                           int x, int y)
@@ -518,7 +517,6 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
     ScreenPtr screen = xf86ScrnToScreen(drmmode->scrn);
     mwv207Ptr ms = mwv207PTR(drmmode->scrn);
     drmmode_bo bo;
-    drmModeAtomicReq *req;
     uint32_t fb_id = 0;
     int ret = -1;
 
@@ -543,35 +541,22 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
         return -1;
     }
 
-    req = drmModeAtomicAlloc();
-    if (!req)
-        goto out;
-
-    ret = 0;
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_FB_ID, fb_id);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_ID,
-                                  drmmode_crtc->mode_crtc->crtc_id);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_SRC_X, 0);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_SRC_Y, 0);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_SRC_W,
-                                  (uint64_t)pixmap->drawable.width << 16);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_SRC_H,
-                                  (uint64_t)pixmap->drawable.height << 16);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_X, x);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_Y, y);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_W,
-                                  pixmap->drawable.width);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_H,
-                                  pixmap->drawable.height);
-
-    if (ret == 0) {
-        ret = drmModeAtomicCommit(drmmode->fd, req,
-                                  DRM_MODE_ATOMIC_NONBLOCK, NULL);
-    }
-    drmModeAtomicFree(req);
-
-out:
+    ret = drmModeSetPlane(drmmode->fd,
+                          drmmode_crtc->overlay_plane_id,
+                          drmmode_crtc->mode_crtc->crtc_id,
+                          fb_id, 0,
+                          x, y,
+                          pixmap->drawable.width, pixmap->drawable.height,
+                          0, 0,
+                          (uint32_t)pixmap->drawable.width << 16,
+                          (uint32_t)pixmap->drawable.height << 16);
     if (ret != 0) {
+        xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
+                   "overlay: SetPlane failed (plane %u, fb %u, %dx%d%+d%+d): "
+                   "%s\n",
+                   drmmode_crtc->overlay_plane_id, fb_id,
+                   pixmap->drawable.width, pixmap->drawable.height, x, y,
+                   strerror(errno));
         drmModeRmFB(drmmode->fd, fb_id);
     } else {
         /* Drop our reference to the previously scanned out buffer.  The
@@ -592,27 +577,21 @@ drmmode_overlay_plane_disable(xf86CrtcPtr crtc)
 {
     drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
     drmmode_ptr drmmode = drmmode_crtc->drmmode;
-    drmModeAtomicReq *req;
     int ret;
 
     if (!drmmode_crtc->overlay_plane_id)
         return -1;
 
-    req = drmModeAtomicAlloc();
-    if (!req)
-        return -1;
+    ret = drmModeSetPlane(drmmode->fd, drmmode_crtc->overlay_plane_id,
+                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (ret != 0) {
+        xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,
+                   "overlay: failed to disable plane %u: %s\n",
+                   drmmode_crtc->overlay_plane_id, strerror(errno));
+        return ret;
+    }
 
-    ret = 0;
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_FB_ID, 0);
-    ret |= overlay_plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_ID, 0);
-
-    if (ret == 0)
-        ret = drmModeAtomicCommit(drmmode->fd, req, DRM_MODE_ATOMIC_NONBLOCK,
-                                  NULL);
-
-    drmModeAtomicFree(req);
-
-    if (ret == 0 && drmmode_crtc->overlay_fb_id) {
+    if (drmmode_crtc->overlay_fb_id) {
         drmModeRmFB(drmmode->fd, drmmode_crtc->overlay_fb_id);
         drmmode_crtc->overlay_fb_id = 0;
     }

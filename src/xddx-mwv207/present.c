@@ -385,6 +385,7 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
     RegionRec win_region;
     BoxRec box;
     Bool fully_visible;
+    int crtc_x, crtc_y;
 
     if (ms->overlay_disabled)
         return FALSE;
@@ -412,11 +413,24 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
     /* The overlay plane sits above the primary plane, so it can only be used
      * when nothing else overlaps the window and the window is not redirected:
      * whatever the plane covers becomes invisible, including other windows.
+     *
+     * This used to require the window to be a direct child of the root window,
+     * which excluded every window a window manager had reparented into a frame
+     * (kwin does that for all normal application windows), i.e. the zero-copy
+     * path could only ever serve override-redirect windows.  That requirement is
+     * unnecessary: window->clipList is kept in absolute screen coordinates and
+     * is already reduced by every ancestor and by every sibling stacked above
+     * the window, so the "window->clipList equals the window rectangle" test
+     * below is exactly the guarantee we need, whatever the window's depth in
+     * the tree.  Coordinates reached through window->drawable are absolute as
+     * well, so no parent walk is required here either.
+     *
+     * The plane position is programmed relative to the CRTC, though, so the
+     * window position has to be rebased onto the CRTC origin first.
      */
-    if (window->parent != screen->root) {
-        OVERLAY_REASON(4, "window is not a child of the root window");
-        return FALSE;
-    }
+    crtc_x = window->drawable.x - xf86_crtc->x;
+    crtc_y = window->drawable.y - xf86_crtc->y;
+
     if (screen->GetWindowPixmap(window) != screen->GetScreenPixmap(screen)) {
         OVERLAY_REASON(5, "window is redirected (compositing/backing pixmap)");
         return FALSE;
@@ -433,15 +447,15 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
         return FALSE;
     }
 
-    /* Negative window coordinates cannot be expressed in the WIN0 position
+    /* Negative CRTC coordinates cannot be expressed in the WIN0 position
      * register, and the plane must stay inside the CRTC.
      */
-    if (window->drawable.x < 0 || window->drawable.y < 0) {
-        OVERLAY_REASON(8, "window has negative coordinates");
+    if (crtc_x < 0 || crtc_y < 0) {
+        OVERLAY_REASON(8, "window is left of/above the CRTC origin");
         return FALSE;
     }
-    if (window->drawable.x + window->drawable.width > xf86_crtc->mode.HDisplay ||
-        window->drawable.y + window->drawable.height > xf86_crtc->mode.VDisplay) {
+    if (crtc_x + window->drawable.width > xf86_crtc->mode.HDisplay ||
+        crtc_y + window->drawable.height > xf86_crtc->mode.VDisplay) {
         OVERLAY_REASON(9, "window is (partly) outside the CRTC");
         return FALSE;
     }
@@ -524,8 +538,8 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
         return FALSE;
 
     if (drmmode_overlay_plane_set(xf86_crtc, pixmap,
-                                  window->drawable.x,
-                                  window->drawable.y) != 0) {
+                                  window->drawable.x - xf86_crtc->x,
+                                  window->drawable.y - xf86_crtc->y) != 0) {
         if (++ms->overlay_set_fails >= 3) {
             if (!ms->overlay_disabled)
                 xf86DrvMsg(scrn->scrnIndex, X_WARNING,
