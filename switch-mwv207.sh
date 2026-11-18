@@ -2011,7 +2011,8 @@ stack_ensure_oss_umd() {
     # 第二个参数 = 允许"内核驱动还不是 mwv207"(整套栈切换时必然如此, KMD 由重启换)
     umd_deploy_files 1 1 >/dev/null || return 1
     rm -f "$LDCONF.vendor-off" "$DRI_LINK.vendor-off" "$AIGLX_LINK.vendor-off" \
-          "$VA_LINK.vendor-off" "$VDPAU_LINK.vendor-off" "$VDPAU_LINK.0.vendor-off" 2>/dev/null || true
+          "$VA_LINK.vendor-off" "$VDPAU_LINK.vendor-off" "$VDPAU_LINK.0.vendor-off" \
+          "$PROFILE_D.vendor-off" "$ENVIRONMENT_D.vendor-off" 2>/dev/null || true
     log "  用户态: 已切到 oss-${UMD_DEPLOYED_VER:-?}"
 }
 
@@ -2031,6 +2032,19 @@ stack_disable_oss_umd() {
         mv -f "$OPENCL_ICD_DISABLED" "$OPENCL_DIR/jmgpu.icd" || true
     fi
     rm -f "$OPENCL_ICD"
+    # 环境变量污染清理 (2026-11-18 审计补)：umd_deploy_files() 往这三处写了
+    # RUSTICL_ENABLE=mwv207 / VDPAU_DRIVER=mwv207，切到厂商栈后它们不会被清掉:
+    #   - VDPAU_DRIVER=mwv207 会让 libvdpau 去找 libvdpau_mwv207.so.1，而该库
+    #     刚刚被 mv 成 .vendor-off，于是厂商栈下 VDPAU 直接失败;
+    #   - RUSTICL_ENABLE=mwv207 指向已停用的 rusticl 设备。
+    # GL 不受影响，所以性能测量看不出问题，但 VA/VDPAU/OpenCL 会读到开源栈残留。
+    # 切回 oss 时 stack_ensure_oss_umd -> umd_deploy_files 会自动重建这三处。
+    if [ -f "$SYS_ENVIRONMENT" ]; then
+        sed -i '/^RUSTICL_ENABLE=/d; /^VDPAU_DRIVER=/d' "$SYS_ENVIRONMENT" \
+            || warn "  清理 /etc/environment 失败"
+    fi
+    [ -f "$PROFILE_D" ] && mv -f "$PROFILE_D" "$PROFILE_D.vendor-off" 2>/dev/null || true
+    [ -f "$ENVIRONMENT_D" ] && mv -f "$ENVIRONMENT_D" "$ENVIRONMENT_D.vendor-off" 2>/dev/null || true
     ldconfig 2>/dev/null || warn "  ldconfig 失败"
     echo "vendor-umd $(date '+%F %T')" > "$STATE_FILE"
 }
