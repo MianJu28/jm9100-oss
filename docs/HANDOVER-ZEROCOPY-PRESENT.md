@@ -1640,3 +1640,40 @@ memcpy 更慢（0.351 / 2 = 176 µs，约为 CPU memcpy 的 1.7 倍）。
   `sudo install -m 0755 /var/backups/mwv207-prep-20261118/Xorg.mwv207patched /usr/lib/xorg/Xorg`
   （glamor 现为未打补丁的 `03fe0a6e…`，发行版原件已丢失、apt 404，对测量干净，可保持）。
 
+#### 11.20.5 回切 OSS 后的天然 A/B：glmark2 frame-end 意外构成 overlay vs 拷贝对照
+
+回切 OSS + 恢复自编核心后（2026-11-18 22:55，X `:0`，verify PASS=4 FAIL=0），
+用 `strace -f -e trace=ioctl -p <Xorg>` + debugfs 同步采样，发现 `glmark2 --frame-end`
+的三个模式恰好走了两条完全不同的 present 路径，构成一个比 OverlayEnable 开关更干净的
+同二进制 A/B：
+
+| frame-end | FPS | MODE_ATOMIC | ADDFB2 / RMFB | CRTC_QUEUE_SEQ | debugfs overlay 命中 | 实际路径 |
+|---|---|---|---|---|---|---|
+| default | 199 | **1663** | 1106 / 1106 | 757 | 3/43 | overlay 零拷贝（走 DDX overlay_flip） |
+| finish | 5150 | **0** | 0 / 0 | 27 | 0/50 | 纯拷贝（glFinish 直写 screen pixmap，无 KMS 提交） |
+| readpixels | 491 | — | — | — | 0/50 | 拷贝 + 读回 |
+
+Xorg 日志印证 finish 模式被 overlay 判据拒绝：`overlay: not used (window is redirected
+(compositing/backing pixmap))`、`(window is clipped or covered by another window)`，
+故完全绕开 overlay。
+
+**结论**：同一二进制、同一硬件、同一面板下，走 overlay 199 FPS、走拷贝 5150 FPS，
+**差 25×**。这是 ioctl 级别的硬证据：慢路径的每一帧都在做一次 `drmModeAtomicCommit`
+（NONBLOCK，但实测 med 3.968 ms 等待型）、一次 `ADDFB2` + 一次 `RMFB`、约 19 次
+`CRTC_GET_SEQUENCE` 轮询，且被"一个 CRTC 每 vblank 仅一次提交"的 KMS 语义钉在
+2× 刷新率（200 FPS @ 100Hz）。拷贝路径零 KMS ioctl，故不受刷新率约束。
+
+这与 §11.13（OverlayEnable A/B：overlay 200 vs 拷贝 1900）方向一致，本轮把差距
+从"开关对比"升级为"同一进程内两条真实代码路径的 ioctl 级对照"。
+
+**修的方向评估（留给后续决策）**：
+- 削 CPU 固定开销（§11.16 的 ADDFB2/RMFB 缓存、CRTC_GET_SEQUENCE 轮询）收益有限：
+  它们只占 5ms 帧预算的 ~4%，而 200 FPS 的上限是 vblank 语义，不是 CPU。
+- 真正要突破 2× 刷新率，只能让多个 overlay 提交在一个 vblank 周期内完成，即给 KMD
+  overlay plane 实现 `.atomic_async_check`/`.atomic_async_update`（6.6 头文件有钩子，
+  但内核 `async_update` 目前只由 legacy cursor 路径设置，用户态 atomic ioctl 无法请求）。
+  这是 KMD 侧改动，需重编 + 重启，风险与工程量都高。
+- 产品取舍：若接受"窗口态高频 present 用拷贝、静态/大尺寸/带宽受限场景用 overlay"，
+  把默认路径改成拷贝即可拿到确定的 25×，风险最低（OverlayEnable 已经支持切换）。
+
+
