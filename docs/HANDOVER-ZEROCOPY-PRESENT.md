@@ -1028,3 +1028,65 @@ Present 的回执仍然按刷新率节奏发放，只是不再阻塞 X 的事件
 周期（`overlay_fb_id` 在飞行中就被 `RmFB` 会被内核拒绝或导致花屏）。
 当前 2× 刷新率已经消除了"零拷贝把帧率砍半"这个最刺眼的代价，剩下的是
 vsync 语义本身的边界。
+
+#### 11.11.7 实践复查：8% 的 EBUSY 是正常背压，不要为它拆掉 `wait_for_vblanks`
+
+在 §11.11 落地后曾观察到大量 `still busy with the previous commit`，一度
+误判为"62% 的帧被退回拷贝路径"，并据此写了一个跳过 `wait_for_vblanks()` 的
+KMD 补丁。**那个判断和补丁都是错的**，这里留下复查过程避免重犯。
+
+**测量错在哪**：第一次统计用了"跑前计数 → 跑 400 帧 → 跑后计数"的差值，但那
+期间 Xorg 恰好重启过（pid 变了），`/var/log/Xorg.<n>.log` 被覆盖重写，前后读
+的不是同一份日志。教训：**统计日志增量必须先确认 Xorg pid 与日志 mtime 没变**，
+或者用 `dmesg -C` 清空后只数本轮。
+
+严谨重测（同一份日志、单客户端、无其他负载）：
+
+| 条件 | EBUSY / 帧 |
+|---|---|
+| 单客户端 800x600 连续 present | **8%**（600 帧 53 次） |
+| 两个客户端同时 present 抢同一 CRTC | ~60% |
+| 客户端被 `timeout` 杀掉 | 一次性一串 |
+
+8% 是 `drm_atomic_helper_setup_commit()` 的正常背压：一次成功提交要占住
+CRTC 的提交槽直到 `flip_done`，客户端每 5ms 一帧而上游在某种情况下要等一个
+vblank（10ms），撞上就 `-EBUSY`、退回拷贝路径。**这不会产生错误，只是浪费
+一次 memcpy。**
+
+**为什么不该"跳过 wait_for_vblanks"**：`mwv207_atomic_commit_tail()` 末尾的
+`drm_atomic_helper_wait_for_vblanks()` 存在的唯一目的，是保证随后
+`drm_atomic_helper_cleanup_planes()` 对 `old_plane_state` 调用的
+`cleanup_fb` 不会 unpin 一个还在扫描输出的 framebuffer：
+
+```c
+static void mwv207_plane_cleanup_fb(struct drm_plane *plane,
+                                    struct drm_plane_state *old_state)
+{
+        ...
+        mwv207_bo_unpin(jbo);      /* 硬件可能还在读这块 buffer */
+        mwv207_bo_unref(jbo);
+}
+```
+
+`drm_atomic_helper_wait_for_vblanks()` 本身**不看 `no_vblank`**（上游
+`drm_atomic_helper_commit_tail()` 里 `fake_vblank` 之后照样调它），所以
+`no_vblank` 只解决 `flip_done`、不解决 `commit_tail` 的占用。想省掉这次等待
+必须换正确的手段（让 `cleanup_fb` 判断引用、或 DDX 侧延迟一帧 `RmFB`），
+而不是拆掉安全检查。为 8% 的背压冒 unpin 在飞 framebuffer 的风险不划算。
+
+补丁已回滚：`switch-mwv207.sh kmd rollback` + `git checkout -- dc/mwv207_kms.c`，
+运行中与磁盘都是 `9D3D71003D52962440CEAFE`。
+
+#### 11.11.8 正确性与稳定性验证（2026-11-18）
+
+| 项目 | 方法 | 结果 |
+|---|---|---|
+| 遮挡 | A 窗走 overlay，B 窗 `XMapRaised` 盖住 A | `plane[35]` 从 `crtc=crtc_0 fb=55` 正确撤为 `crtc=(null) fb=0`，截图无残影 |
+| 移动 | present 中三次 `XMoveWindow` | `crtc-pos` 依次 `+100+100` / `+900+500` / `+1400+150`，逐帧跟随（验证了相对 CRTC 原点的坐标修复） |
+| VT 切换 | `chvt 2` → `chvt 1` | `AIGLX: Resuming AIGLX clients after VT switch`，overlay 立即恢复，200 FPS 不变 |
+| 资源泄漏 | 连续 3000 帧 | `VmRSS` 128096 kB、`VmSize` 391104 kB、framebuffer 条目 32，跑前跑后完全一致 |
+| 建/销窗口压力 | 20 轮 `orfps` 拉起退出 | `failed to point` / `disabling the zero-copy` / `atomic commit failed` / `failed to disable plane` 全为 0，`dmesg` 无 WARNING/BUG/call trace |
+| GL 回归 | `tools/gl-regression.sh` | **pass=10 fail=0 skip=0**（query/fbo/texcheck/texbench/bufbench/dualblend/dmabuf/rbbench/dualarena/glmark2） |
+
+注：唯一的 `(EE)` 是 `open /dev/fb0: No such file or directory`，与 overlay 无关
+（这台机器没有 `/dev/fb0`，fbdev 走 DRM 客户端）。
