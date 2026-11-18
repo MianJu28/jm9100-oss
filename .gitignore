@@ -32,3 +32,4 @@ tests/gltest-mwv207
 *.o
 tests/present-bench/present-bench
 tests/present-xcb/present-xcb
+tests/overlay-probe/overlay-probe
