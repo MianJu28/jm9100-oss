@@ -1738,3 +1738,35 @@ unthrottled 参考：overlay ON 800×600 200 FPS 时 Xorg ~180 µs/帧、客户�
 
 ## 11.22.4 决策
 **不实现 KMD async 提交补丁。** 保留公平 A/B 结论：按系统 CPU 口径 overlay 当前已是最优路径（95µs vs 拷贝 128–167µs），默认维持 overlay ON，不改拷贝。单客户端 2× 刷新率是 KMS「每 CRTC 每 vblank 一次提交」的语义所限，属硬件/协议层约束，多客户端并发总吞吐可达 930 FPS 证明服务端无瓶颈。本节作为被评估并否决的备选方案留档。
+
+
+#### 11.23 补测修正 §11.21：patched glamor 恢复后 overlay 与拷贝 CPU 基本持平
+
+## 11.23.1 问题：§11.21 有一个未控变量
+切厂商栈前的准备（第 2 项）把 `libglamoregl.so` 换成了**未打补丁版**（`03fe0a6e…`），回切 OSS 时只恢复了自编 Xorg 核心，**漏了 glamor**。本次核查发现：当前 `/usr/lib/xorg/modules/libglamoregl.so` 的 `GLAMOR_NO_BLIT`/`glamor_copy_fbo` 命中均为 0，而备份 `/var/backups/mwv207-prep-20261118/libglamoregl.so.mwv207patched`（`6a1c6822…`）命中为 2。
+⇒ §11.21 的公平 A/B 是在 **unpatched glamor** 下做的。而拷贝路径恰恰依赖 `glamor_copy`（§11.15：CopyArea 走 GPU blit），overlay 零拷贝路径不走它。所以「拷贝更费 CPU」里有一部分可能是**未打补丁的慢 glamor** 造成的，不是路径本质差异。
+
+## 11.23.2 恢复与重测（patched glamor `6a1c6822…`，800×600 @100 FPS，settle 20s）
+恢复操作（回滚通路完整）：
+```
+install -m 0644 /usr/lib/xorg/modules/libglamoregl.so /var/backups/mwv207-prep-20261118/libglamoregl.so.unpatched-current
+install -m 0755 /var/backups/mwv207-prep-20261118/libglamoregl.so.mwv207patched /usr/lib/xorg/modules/libglamoregl.so
+systemctl restart lightdm
+```
+Xorg 日志确认 `glamor X acceleration enabled on MWV207`，`verify-overlay-present.sh` PASS=4 FAIL=0。
+
+公平 A/B（`fairbench` + `fairA.sh`，单变量只切 `OverlayEnable`，都用 `fairbench` 第 5 参限到 100 FPS，Xorg CPU 取 `schedstat` 纳秒字段）：
+
+| 路径 | §11.21 未打补丁（µs/帧） | 本次 patched glamor（µs/帧，原始调度统计） | patched 下中位数 |
+|---|---|---|---|
+| overlay ON | 95 / 99 / 95 / 95 | 90 / 89 / 125 / 91 | **90.5 µs** |
+| copy（OverlayEnable=false） | 142 / 142 / 167 / 128 | 88 / 87 / 114 / 84 / 101 / 129 | **88 µs** |
+
+（每次 601 帧 / 6 秒；上面数字是 `schedstat` 差值/帧，未逐次扣 idle 基线 ~10–18µs；two runs 合并后噪声较大，故取中位数。加上 outlier 后的区间：overlay 89–125µs、copy 84–129µs。）
+
+## 11.23.3 结论修正
+- **patched glamor 让拷贝路径的 Xorg CPU 从 ~135µs 降到 ~88µs（约 −35%）**，与 overlay 的 ~90µs **基本持平**（差异在测量噪声内）。§11.21「overlay 按系统 CPU 口径省 25–40%」是 unpatched glamor 这个未控变量造成的，现予修正。
+- 这不改变 §11.21 的核心结论：**按系统 CPU 口径，overlay 并不比拷贝差**（持平），所以默认维持 overlay ON 依然合理（不更差，且在带宽受限场景仍更优）；也没有依据改成默认拷贝。
+- 也不改变 §11.19/§11.20/§11.22：追 glxgears/客户端 benchmark FPS 是口径陷阱、KMD async 是负优化——这些都成立。
+- 这反而印证了 §11.18 的结构性判断：拷贝路径的每帧两次全帧搬运（平铺→线性影子 + glamor→屏幕）中，第二次的成本高度依赖 glamor 实现——blit 快路径正是针对它，收益 ~35%。
+- 现场已恢复：patched glamor 在位、99-overlay-off.conf 已删、overlay ON 默认、`verify-overlay-present.sh` PASS=4 FAIL=0、X 在 `:0`（自编核心 `91ee2d4b…`）。
