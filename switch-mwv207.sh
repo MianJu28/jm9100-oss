@@ -2158,7 +2158,12 @@ stack_prepare_to() {
 #   vendor       -> 黑 mwv207, 不黑 jmgpu, 并让 jmgpu 随 systemd-modules-load 自启
 grub_token_set() {   # $1=token $2=1 加入 / 0 移除
     local tok="$1" want="$2"
-    cp -a /etc/default/grub /etc/default/grub.bak-stack-vendor 2>/dev/null || true
+    # 只在备份不存在时创建：vendor 分支会连续调本函数两次(加 mwv207 黑名单 +
+    # 去 jmgpu 黑名单)，若每次都覆盖，第二次就把"已被改过"的内容存成备份，
+    # 备份于是无法用于还原(2026-11-18 实测复现)。
+    if [ ! -f /etc/default/grub.bak-stack-vendor ]; then
+        cp -a /etc/default/grub /etc/default/grub.bak-stack-vendor 2>/dev/null || true
+    fi
     python3 - "$tok" "$want" <<'PY'
 import re, sys
 tok, want = sys.argv[1], sys.argv[2] == '1'
@@ -2174,7 +2179,12 @@ s = s[:m.start(1)] + ' '.join(tokens) + s[m.end(1):]
 open(path, 'w', encoding='utf-8').write(s)
 PY
     [ $? = 0 ] || { warn "  改写 /etc/default/grub 失败"; return 1; }
-    update-grub >/dev/null 2>&1 || warn "  update-grub 失败"
+    # 必须中止：只改 /etc/default/grub 而不重生成 grub.cfg，会留下"配置与启动项
+    # 不一致"的状态，重启后用的还是旧 cmdline，看起来像切换没生效。
+    if ! update-grub >/dev/null 2>&1; then
+        warn "  update-grub 失败，开机参数未生效，中止切换"
+        return 1
+    fi
     if [ "$want" = 1 ]; then log "  开机参数: 已加入 $tok"; else log "  开机参数: 已移除 $tok"; fi
     return 0
 }
@@ -2206,6 +2216,7 @@ Description=MWV207 切换后自检
 After=lightdm.service
 [Service]
 Type=oneshot
+TimeoutStartSec=180
 ExecStart=/home/admin/jm9100-oss/switch-mwv207.sh stack postboot
 [Install]
 WantedBy=multi-user.target
@@ -2276,7 +2287,14 @@ stack_apply_stage() {
     # 内核态需要切换(且不能热卸载)时不再停 lightdm 硬干, 直接重启释放。
     if [ "$(stack_kmd_state 2>/dev/null)" != "$target" ]; then
         log "  内核态需从 $(stack_kmd_state 2>/dev/null) 换到 $target → 走重启释放路径"
-        stack_reboot_to "$target"
+        if ! stack_reboot_to "$target"; then
+            # 重启前的准备(改 grub / 写自检单元)失败时绝不能静默成功返回：
+            # 此时用户态已经按 target 切走，桌面还没重启，属于必须收尾的中间态。
+            warn "  reboot 路径准备失败 → 自动回滚到 builtin"
+            stack_rollback_to_builtin
+            echo "failed $(date '+%F %T') target=$target" > "$STACK_STATE_RESULT"
+            return 1
+        fi
         return 0
     fi
 
@@ -2350,7 +2368,12 @@ stack_switch_to() {
 
     if [ "$DRY_RUN" = 1 ]; then
         log "[dry-run] 阶段 1 前台: 切用户态($target) + 放 KMD 模块文件 (不动桌面)"
-        log "[dry-run] 阶段 2 detached: 停 lightdm → rmmod/modprobe → 起 lightdm → 自检 (失败回滚 builtin)"
+        if [ "$(stack_kmd_state 2>/dev/null)" != "$target" ]; then
+            log "[dry-run] 阶段 2 detached: 内核态不同 → 改写 grub 开机参数并【重启整机】，"
+            log "          开机后自检；厂商态不自动拉起桌面（需再 start lightdm）"
+        else
+            log "[dry-run] 阶段 2 detached: 停 lightdm → rmmod/modprobe → 起 lightdm → 自检 (失败回滚 builtin)"
+        fi
         return 0
     fi
     if [ "$cur" = "$target" ]; then
@@ -2389,7 +2412,9 @@ stack_main() {
         prepare) shift; need_root "stack prepare"; stack_prepare_to "$@" ;;
         builtin|oss|vendor) stack_switch_to "$1" ;;
         menu)    shift; stack_menu "$@" ;;
-        *)       usage ;;
+        # 打错子命令(实测: stack verdor)过去只打印 usage 就 rc=0 退出，
+        # 使用者会以为切换已下发，实际什么都没做 —— 必须显式失败。
+        *)       usage; exit 1 ;;
     esac
 }
 
