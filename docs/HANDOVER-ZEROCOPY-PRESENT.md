@@ -1702,3 +1702,39 @@ unthrottled 参考：overlay ON 800×600 200 FPS 时 Xorg ~180 µs/帧、客户�
 - **不把默认路径改成拷贝**。`OverlayEnable`（默认 true）仍保留，供带宽受限/低端场景按需关闭。
 - 真正的性能瓶颈不是 CPU 而是「一个 CRTC 每 vblank 只能提交一次」的 KMS 语义：它把单客户端钉在 2× 刷新率，多客户端并发总吞吐可达 930 FPS（§11.12），服务端仍有余量。若要突破单客户端上限需 KMD 侧 `.atomic_async_check`/`.atomic_async_update`，风险与工程量高，暂不做。
 - 现场已恢复 overlay ON 默认（删除 99-overlay-off.conf 并重启 lightdm），`verify-overlay-present.sh` = PASS=4 FAIL=0。
+
+
+#### 11.22 KMD 异步提交（atomic_async_update）探索结论：可行但是负优化，放弃
+
+用户选定探索「KMD 侧 atomic async 提交突破单客户端 2× 刷新率上限」。读完 6.6 内核源码与 KMD overlay plane 实现后，结论是**技术上可行，但方向错误，决定不实现**。
+
+## 11.22.1 触发路径（权威，6.6 源码，从 harness 取回 drivers/gpu/drm/drm_atomic_{uapi,helper}.c）
+- 用户态 atomic ioctl **无法请求 async**：`drm_atomic_uapi.c:1365`
+  ```c
+  if (arg->flags & DRM_MODE_PAGE_FLIP_ASYNC) {
+      drm_dbg_atomic(dev, "commit failed: invalid flag DRM_MODE_PAGE_FLIP_ASYNC\n");
+      return -EINVAL;
+  }
+  ```
+- `async_update` 唯一置位点：`drm_atomic_helper.c:1081`
+  ```c
+  if (state->legacy_cursor_update)
+      state->async_update = !drm_atomic_helper_async_check(dev, state);
+  ```
+  而 `legacy_cursor_update` 只在 `update_plane`/`disable_plane` 中当 `plane == crtc->cursor` 时设置（`:3156`/`:3194`）⇒ overlay（type=OVERLAY）默认永远走不到。
+- `drm_atomic_helper_async_check()`（`:1866`）要求：无 modeset、**单 plane**、crtc 不变、`funcs->atomic_async_update` 非 NULL、无 fence、old commit 的 `hw_done` 已完成（否则 EBUSY）。
+- `drm_atomic_helper_commit()` 的 async 分支（`:2008-2016`）直接 `prepare_planes → atomic_async_commit → cleanup_planes` 后返回，**完全跳过 setup_commit / queue_work / commit_tail / wait_for_vblanks**，在调用者上下文同步完成、不等 vblank。
+- 本机 6.6：`drm_kms_helper.ko` 确实导出 `drm_atomic_helper_async_check/commit`（`nm` 已确认）；钩子在 `/usr/src/linux-headers-6.6.159-arm64-desktop-hwe/include/drm/drm_modeset_helper_vtables.h:1397/1434`。
+- KMD 侧：`src/kernel-6.6/dc/mwv207_va.c:339-345` 的 `mwv207_overlay_helper_funcs` 目前只有 `prepare_fb/cleanup_fb/atomic_check/atomic_update/atomic_disable`，无 async 钩子。
+
+## 11.22.2 可行的绕过方案（未实现）
+在 KMD `mwv207_plane_atomic_check()` 里对「单 overlay plane、无 modeset、crtc 不变」的 state 主动调 `drm_atomic_helper_async_check()` 成功后置 `state->async_update = 1`；并补 `atomic_async_check` + 专用 `atomic_async_update`（从 `new_state` 取 fb 而非 `plane->state`，按头文件要求交换两态 fb）。buffer 生命周期风险中等可控（WIN0 寄存器原子切换，`prepare_planes` 先 pin 新 fb，`cleanup_planes` 后放旧 fb），不是拦路虎。
+
+## 11.22.3 为什么放弃（决定性理由）
+- async path 带来的唯一实际变化是客户端能提交远超刷新率的帧（200 → 理论几千 FPS）。但 §11.21 公平 A/B 已证伪该指标：**超过 100 FPS 的客户端帧全被覆盖丢弃，实际上屏率被面板钉死 100 FPS**。
+- 每提交一帧 async path 都要跑一次 `prepare_planes + atomic_async_commit + cleanup_planes`，加上 DDX 侧 `gbm_bo_from_pixmap` / `ADDFB2` / `RmFB`。客户端跑到 1000 FPS 时这套开销放大 10× ⇒ **系统总 CPU 不降反升、丢弃帧更多**。
+- 它优化的正是「客户端 benchmark FPS」这个假象，与 §11.21 建立的「按系统 CPU 口径评估」结论直接冲突；不会让画面更流畅，只会让 glmark2 数字好看。
+- 与 §11.17/§11.19 的 5982 FPS 误判属同一类错误：把被异步放大/丢弃的客户端数字当系统收益。
+
+## 11.22.4 决策
+**不实现 KMD async 提交补丁。** 保留公平 A/B 结论：按系统 CPU 口径 overlay 当前已是最优路径（95µs vs 拷贝 128–167µs），默认维持 overlay ON，不改拷贝。单客户端 2× 刷新率是 KMS「每 CRTC 每 vblank 一次提交」的语义所限，属硬件/协议层约束，多客户端并发总吞吐可达 930 FPS 证明服务端无瓶颈。本节作为被评估并否决的备选方案留档。
