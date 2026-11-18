@@ -1250,3 +1250,131 @@ atomic 提交的开销里还回去了。它的价值在**大尺寸窗口**（mem
 这也解释了厂商栈为什么两种模式都要有：它的 `OverlayEnable` 式判断本质上是**按面积路由**。
 当前实现是全局开关（一个 X server 一个值），若要真正实用，应该做成按窗口面积/扫描输出
 带宽的自动决策，而不是全局二元开关。
+
+#### 11.15 更正：11.13 / 11.14 的 CPU 对比是错的，重测后的真实结论
+
+11.13 和 11.14 里那些"Xorg CPU 27 vs 19 ticks""全屏 overlay 省 60% CPU"的数字
+**不可信**，必须作废。原因是测量方法有三处硬伤：
+
+1. **粒度太粗**：`/proc/<pid>/stat` 的 utime+stime 单位是 USER_HZ=100 的 tick（10ms）。
+   跑 2000 帧总共才产生 8–27 个 tick，量化误差达 ±50%，而我要分辨的差异正好在这个量级。
+2. **不同路径的帧数不同**：两条路径吞吐差 10 倍（200 vs 2000 FPS），
+   同一个 3 秒窗口里处理的帧数差一个数量级，直接比 ticks 毫无意义。
+3. **没有核实 overlay 当时是否真的生效**：窗口被遮挡、超出 CRTC、尺寸过大时
+   overlay 会被静默拒绝并退回拷贝路径，于是"overlay 组"里混进了拷贝数据。
+   `orfps 1200 1200` 这类超出屏幕高度的尺寸就必然退回拷贝。
+
+**重测方法**：`/proc/<pid>/schedstat` 第 1 字段（纳秒级 CPU 时间）+ 固定 3000 帧 +
+每个尺寸运行中采样 debugfs 确认 `plane[35]` 是否真的 `crtc=crtc_0` 且 `fb!=0`，
+`vblank_mode=0` 解除客户端 vsync。
+
+**结果（单位：µs/帧，越小越好；仅统计 overlay 确认生效的尺寸）**
+
+| 尺寸 | overlay 开（零拷贝生效） | overlay 关（拷贝路径） |
+|---|---|---|
+| 400×300 | 51.0 µs | 47.1 µs |
+| 1280×720 | 90.5 µs | 40.3 µs |
+
+吞吐（同一次测量）：overlay 283 / 217 FPS；拷贝 10366 / 1555 FPS。
+
+**结论完全反转**：overlay 每帧消耗的 CPU **比拷贝路径更高**（1280×720 时 2.2 倍），
+而且吞吐被锁在 2× 刷新率。11.14 说的"全屏 overlay 省 60% CPU"是把 tick 噪声
+当成了信号。
+
+**为什么拷贝在 CPU 上反而更便宜**
+
+因为拷贝根本不是 CPU memcpy。本机 glamor 已启用
+（`glamor X acceleration enabled on MWV207`），`CopyArea` 走的是 **GPU blit**，
+不从 Xorg 的 CPU 时间里出。我单独量的裸 memcpy 基准是：
+
+| 缓冲 | CPU memcpy |
+|---|---|
+| 1920000 B (480×1000) | 0.112 ms = 112 µs |
+| 3686400 B (921×1000) | 0.262 ms = 262 µs |
+| 7600000 B (1900×1000) | 0.570 ms = 570 µs |
+
+如果拷贝真走 CPU，1280×720 光 memcpy 就要 262 µs，远超实测的 40.3 µs。
+所以那 40 µs 是 glamor 提交一次 GPU blit 的命令开销，像素搬运在 GPU 侧完成。
+
+而 overlay 路径每帧的开销构成（`strace -e trace=ioctl` 4 秒采样）：
+
+```
+16875  DRM_IOCTL_CRTC_GET_SEQUENCE   ← 最大的开销来源
+  890  DRM_IOCTL_MODE_ATOMIC
+  788  DRM_IOCTL_MODE_RMFB
+  788  DRM_IOCTL_MODE_ADDFB2
+  784  DRM_IOCTL_CRTC_QUEUE_SEQUENCE
+```
+
+`CRTC_GET_SEQUENCE` 每帧约 21 次（16875/890），来自 `mwx_get_kernel_ust_msc()`
+被 Present 反复调用来判断 `exec_msc`。加上每帧一次 `ADDFB2` + `RMFB`
+（因为每帧都要把客户端 pixmap 重新 import 成 framebuffer），这套固定开销
+本身就超过了 glamor blit 的命令开销。
+
+**那 overlay 到底买到了什么**
+
+它买到的是**显存带宽**，不是 CPU：省掉了一次 GPU blit 的像素读写。
+这个收益在 Xorg 的 CPU 时间里看不见，只能从 GPU 侧或系统总线上量。
+对这台机器（memcpy 13–17 GB/s 带宽充裕、2160p 以下尺寸）来说，这笔带宽
+省下来并不产生可观测的收益，反而赔上了吞吐和 CPU。
+
+**最终取舍（诚实版）**
+
+- 在这台机器 + 这套 KMD/X server 上，**拷贝路径（`OverlayEnable false`）是可测更优的默认**：
+  CPU 更低、吞吐高 7–25 倍、上屏率同样到面板上限。
+- overlay 零拷贝通路的正确适用面是**带宽受限**的场景（低端 SoC、4K 以上扫描输出、
+  或多路叠加导致 GPU blit 带宽吃紧），而不是"省 CPU"。
+- 因此 `OverlayEnable` 这个开关是必要的：它让使用方按硬件能力选。
+  但**默认值该不该是 true，取决于目标平台**，不能用"零拷贝一定更快"的直觉来定。
+
+后续若要让 overlay 真正有竞争力，要削的是那三笔固定开销：
+不要每帧 `ADDFB2`/`RMFB`（缓存 framebuffer id 复用）、
+不要每帧轮询 `CRTC_GET_SEQUENCE`（用 flip 完成事件驱动）、
+以及解决每 vblank 一次提交的限制。
+
+#### 11.16 overlay 固定开销的构成与优化方向（含一个不能做的优化）
+
+11.15 确认 overlay 路每帧 CPU 更高之后，用 `strace -e trace=ioctl -T` 拆开看它的开销构成
+（800×600，采样 4 秒）：
+
+```
+16875  DRM_IOCTL_CRTC_GET_SEQUENCE   ← 每帧约 19 次，平均 6.3 µs/次
+  890  DRM_IOCTL_MODE_ATOMIC         ← 每帧 1 次
+  788  DRM_IOCTL_MODE_ADDFB2         ← 每帧 1 次
+  788  DRM_IOCTL_MODE_RMFB           ← 每帧 1 次
+  784  DRM_IOCTL_CRTC_QUEUE_SEQUENCE ← 每帧 1 次
+```
+
+对比拷贝路径同样 4 秒只有 715 次 `CRTC_GET_SEQUENCE`（每帧 1 次）。
+`ioctl` 总计 587 ms / 67286 次，平均 8.7 µs —— 单次很便宜，但 overlay 每帧要付
+**约 23 次**，累计就是那 90–130 µs/帧。
+
+**三笔可削的固定开销**
+
+1. **每帧 `ADDFB2` + `RMFB`**：现在 `drmmode_overlay_plane_set()` 每帧都
+   `gbm_bo_from_pixmap` → `drmmode_bo_import`（`drmModeAddFB2WithModifiers`）
+   提交后旧 id 立刻 `drmModeRmFB`。而客户端的窗口 pixmap 在双/三缓冲下是**复用**的，
+   同一个 GBM BO 每帧重复 import/销毁，纯属浪费。
+   优化方向：按 GBM BO handle 缓存 `fb_id`。
+
+   **但这件事有 use-after-free 风险，本轮没有做**：缓存 key 用 handle 时，
+   若原 pixmap 被销毁、handle 被新 pixmap 复用，就会命中一条指向已释放缓冲的陈旧
+   `fb_id`，导致画面错乱或内核侧报错。要做对，必须同时具备：
+   - 在 pixmap 销毁路径上失效缓存项（需要挂 glamor/pixmap 的 destroy hook），或
+   - 让缓存项持有 `gbm_bo` 引用并配明确的回收时机（否则缓冲永不释放）。
+   这两条都需要比本轮更完整的 pixmap 生命周期验证，不适合在没有回归套件的情况下
+   顺手加进去。记录在此，作为后续明确任务。
+
+2. **每帧轮询 `CRTC_GET_SEQUENCE` 约 19 次**：来自 present 反复判断 `exec_msc`
+   （`mwx_get_kernel_ust_msc()` → `drmCrtcGetSequence()`）。
+   优化方向：用 flip 完成事件驱动替代轮询。
+
+3. **每 vblank 一次提交的上限**：这是 KMD/DRM 的语义约束（见 11.10.1），
+   不是 DDX 能绕过的。
+
+**当前建议**
+
+- 在本机（带宽充裕、尺寸 ≤1080p）把默认路径设为拷贝：`Option "OverlayEnable" "false"`。
+- overlay 留给带宽受限场景。
+- 真正的下一步是削 1 和 2 两笔开销 —— 在它们被削掉之前，overlay 的"零拷贝"收益
+  被这些固定成本完全淹没，这在 11.15 的数据里已经体现得很清楚。
