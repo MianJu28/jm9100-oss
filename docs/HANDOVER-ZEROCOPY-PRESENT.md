@@ -1879,3 +1879,135 @@ D5 三项窥孔编译正确、像素一致，但在本 UMD/硬件上不产生可
 - 教训再次确认：**不要对生产 Xorg 用 gdb attach / 长时间挂 strace**；探测污染会制造难以复现的假故障。
 
 现场（本轮结束）：systemd running、lightdm active/NRestarts=0、X :0、KMD srcversion 9D3D71003D52962440CEAFE、`verify-overlay-present.sh` PASS=4 FAIL=0、git HEAD 89c5c12。
+
+### 11.27 厂商栈同口径实测：离屏 1.48× 差距不存在，真正落后的是回读路径（2026-11-19）
+
+§11.26 之后仍在追「离屏 glmark2 build 800×600 我方 189 µs vs 厂商 130.6 µs（1.48×）」。
+先做了指令级对比，证明这条路走不通；随后按用户决定手动切到厂商栈，用同一份二进制、
+同一份着色器、同一台机器、同一个 display 做了逐项对比，结论是**这个差距在硬件层面不存在**。
+
+#### 11.27.1 指令级对比被证伪
+
+`mwv207_shader.c:1025` 的 `if (result && unlikely(ctx->ws->debug & 0x1))` 就是 ISA dump 开关，
+而 `mwv207_debug=nir_all`（= 0x201）恰好包含 bit 0x1，所以一条命令即可拿到 ISA：
+
+```bash
+export DISPLAY=:0
+mwv207_debug=nir_all glmark2 --off-screen -b build:duration=1 > /tmp/isa-build.txt 2>&1
+```
+
+glmark2 `build` 场景（`/usr/share/glmark2/shaders/light-basic.vert` + `light-basic.frag`）：
+
+- **片元着色器只编译出 1 条指令**：`NOP void,void,void,void`，且 `special: ps_color_out_reg=1`
+  （输出寄存器直接接 varying）。片元侧零工作量，不存在"厂商指令更少"的空间。
+- **顶点着色器 14 条**：两个 mat4 的 MUL/MAD 链、`DP3+RSQ+MUL` 归一化、`DP3` 点积、
+  `SELECT.lt` 取 max(dot,0)、`MOV r1.w,1.0`。对 `normalize+dot+2×mat4` 已接近最优。
+
+⇒ 指令级对比无法解释 1.48×，该方向作废。
+
+另外 `scene-build.cpp` 的 `setup()/draw()` 里**没有 `glEnable(GL_DEPTH_TEST)`**，
+所以此前关于 tile-status / early-Z（HSR）节省 overdraw 的假设也一并作废——没有深度缓冲。
+
+#### 11.27.2 同口径实测（切换由用户手动执行，脚本未自动切栈）
+
+切换命令（用户执行）：`sudo VENDOR_WD_TIMEOUT=3600 ./switch-mwv207.sh stack vendor`；
+还原：`sudo ./switch-mwv207.sh vendor rollback`。厂商态确认：`jmgpu.ko` 在位、
+`glxinfo -B` 报 `Jingjia JM9100` / `4.0 V1.8.0`；OSS 态报 `MWV207 (JingjiaMicro Corporation)` / `Mesa 24.1.2`。
+
+探针统一放在目标机 `~/bench/`（`/tmp` 会因重启清空），源码与二进制并存：
+`eglbench`（EGL surfaceless）、`xzbench`（同程序换渲染目标）、`readbench`（回读归因）、
+`fillbench`、`framebench`、`sync1`。数据留档 `oss-baseline.txt`、`oss-xzbench.txt`、
+`oss-readbench.txt`、`vendor-summary.txt`。
+
+**FBO RGBA8 纹理目标（xzbench，同一份二进制）**
+
+| 指标 | OSS | 厂商 | 结论 |
+|---|---|---|---|
+| 800×600 满屏填充 | 85.5 µs / 5.61 Gpx/s | 90.6 µs / 5.30 Gpx/s | 我方略胜 |
+| 1920×1080 满屏填充 | 348.6 µs / 5.95 Gpx/s | 359.1 µs / 5.77 Gpx/s | 我方略胜 |
+| 800×600 clear+finish | 33.5 µs | 222.8 µs | 我方快 6.6× |
+| 1920×1080 clear+finish | 19.2 µs | 767.1 µs | 我方快 40× |
+| 空 `glFinish` | 15.1 µs | 34.4 µs | 我方快 2.3× |
+| 空 `glFlush` | 1.16 µs | — | — |
+| 1 像素回读 800×600 | 1793 µs | 263 µs | **厂商快 6.8×** |
+| 1 像素回读 1920×1080 | 8135 µs | 807 µs | **厂商快 10×** |
+
+**framebench（800×600，scissor 2×2 压掉填充，只留固定开销）**
+
+| 项 | OSS | 厂商 |
+|---|---|---|
+| A `clear+finish` | 23.4 µs | 48.8 µs |
+| B `clear+1draw+finish` | 25.6 µs | 68.2 µs |
+| C `clear+4draw+finish` | 29.0 µs（7.25 µs/draw） | 117.0 µs（29.2 µs/draw） |
+| D 批量 4 draw、只 finish 一次 | 5.75 µs/帧（1.44 µs/draw） | 46.0 µs/帧（11.5 µs/draw） |
+| E 空 `glFinish` | 16.6 µs | 34.4 µs |
+
+#### 11.27.3 为什么 glmark2 的跨栈数字不能用
+
+厂商栈 glmark2 build 800×600 报 **103 µs/帧**（我方 189 µs）。把它自己的微观数据放进来：
+
+- 厂商栈**单次** 800×600 `glClear` 就要 **222.8–309.8 µs**（fillbench 里 0.3098 ms）；
+- 厂商栈满屏 1-NOP 填充一帧 = **90.6 µs**；
+- ⇒ clear + 一次填充已 >300 µs，而它声称**整帧（clear+draw+finish）= 103 µs**，物理上不可能。
+
+同一条线索还出现在 pbuffer 上：厂商 pbuffer 800×600 填充要 **1312 µs**（0.37 Gpx/s），
+而像素数多 4.3 倍的 1920×1080 只要 **361 µs**（5.74 Gpx/s）——像素更少反而慢 3.6 倍，
+是典型的"特定尺寸落入病态路径"。
+
+结论：**两栈的每帧结束语义不同，`glmark2 --off-screen` 的跨栈帧时间不反映"完成的工作"**。
+这与 §11.19 的早期判断一致（历史 5982 FPS 是异步 swap 口径的下界、不可比），
+只是这次拿到了直接反证。
+
+顺带记录三种 frame-end 在两栈的表现（build 800×600）：
+
+| frame-end | OSS | 厂商 |
+|---|---|---|
+| `none` | 0.005 ms | 0.066 ms |
+| `finish` | 0.189 ms | 0.098 ms |
+| `readpixels` | 1.519 ms | 0.236 ms |
+
+厂商 `finish`(0.098) 与 `none`(0.066) 只差 32 µs，而它自己的空 `glFinish` 就是 34 µs
+⇒ 在 glmark2 这条路径上，厂商的帧时间基本没有包含 GPU 的绘制时间。
+
+#### 11.27.4 真正落后的一项：tiled 表面的回读
+
+`readbench`（800×600 RGBA8 FBO，8 帧取均值）归因结果：
+
+| 用例 | 800×600 | 1920×1080 |
+|---|---|---|
+| A `draw` + 1 像素回读（无 clear，`ts.enable` 应为 false） | 1570 µs | 5429 µs |
+| B `clear` + `draw` + 1 像素回读 | 1448 µs | 5500 µs |
+| C `clear` + `draw` + 100×100 回读 | 1994 µs | 6132 µs |
+| D `clear` + `draw` + 整面回读 | 2829 µs | 9612 µs |
+
+三个结论：
+
+1. **成本几乎与读多少像素无关**：1 像素 1570 µs，整面 2829 µs，只有 1.8× 差异。
+   即每次回读都在付"整面转换"的固定成本，读 1 个像素也是全额。
+2. **不是 tile-status 的 `disable_tile` 造成的**：A 用例没有 clear（不触发快速清屏、
+   `ts.enable` 为 false），成本与 B 完全一样。
+3. **不是暂存分配造成的**：`MWV207_STAGING_REUSE=0` 与默认值下四个用例的成本差异 <3%。
+
+转换速率算一下：800×600 整面 480000 像素用 1.5 ms ≈ **0.32 Gpx/s**，是同尺寸 GPU 填充
+（5.61 Gpx/s）的 1/17。GPU 做一次 blit 不该这么慢，说明这条 tiled→linear 转换路径
+（`mwv207_blit_resource_box` → `mwv207_copy_image`）里存在非 GPU 的逐块处理，
+或者每帧重复提交了大量小命令。厂商同一操作只要 263 µs（1080p 807 µs），
+且其成本随面积增长的比例也远小于我方（480k→2073k 只涨 3.1×，我方涨 4.5×），
+说明厂商用的是按矩形范围的硬件 untile（`jmo_SURF_FillFromTile` 系列）。
+
+影响面：截图、WebRTC 取帧、Wine/DXVK 回读、视频后处理、任何 `glReadPixels` 应用。
+这是**真实业务负载下的性能缺陷**，比"离屏 benchmark 差 1.48×"重要得多，
+且有一台可对照的厂商实现作为目标值。
+
+**待办**：把回读路径改成按矩形范围的硬件 untile（`mwv207_transfer_map` 的 READ 分支
+不再依赖整面 `disable_tile`/整面 copy），并以像素比对验证正确性。
+这是 UMD 层改动，可用环境变量保留回退开关。
+
+#### 11.27.5 教训
+
+- **跨栈比较必须先核对"同一件工作量"**：一个连 800×600 `glClear` 都要 222 µs 的栈，
+  不可能在 103 µs 内完成 clear + 满屏绘制 + 同步。数字自相矛盾时，先怀疑口径，不要怀疑硬件。
+- **`--off-screen` 不是中立的基准面**：pbuffer 路径在两栈上都是病态的（我方 1.41–1.51 Gpx/s，
+  厂商 0.37–5.74 Gpx/s 乱跳），代表不了硬件能力。
+- 这一整条"离屏 1.48× 差距"的线索到此关闭：填充率持平、清屏/提交/同步我方占优，
+  剩下的唯一实质差距是回读路径。
