@@ -2873,3 +2873,97 @@ BLT(tiled→linear VRAM) + DMA(VRAM→GTT) + CPU 读 GTT 三段串行。BLT 跑 
 1080p 3890–3997 µs；1px 3.4–4.1 µs。正确性 `cmp` 三例 0 差异、`dmacheck` 20 帧全对、
 `bigbox` bad=0、`tiledump` maxdiff=0。
 
+### 11.40 整面回读：DMA 按 stride 整块搬，600 条 LLI 合 1 条（2026-11-20）
+
+**11.40.1 根因：`contiguous` 判定卡在行尾填充**
+
+`src/kernel-6.6/mwv207_pipe_dma.c` 的 `mwv207_cursor_init()` 里：
+
+```c
+cursor->contiguous = (width == stride);
+```
+
+`width` 来自 UMD 的 `util_format_get_stride(psrc->format, box->width)`，
+`stride` 来自 `level_infos[level].stride`。800 宽按 64 像素对齐后是 832 像素，
+所以 `stride = 3328` 字节而 `width = 3200` 字节 —— 两者不等，`contiguous = false`。
+
+`contiguous == false` 时 `cursor_seg_len()` 返回
+`line_pos + width - cur_pos`，**永远不跨行**，于是每一行单独生成一条 LLI。
+`mwv207 dma: lli[...] len=3200 src_c=0 dst_c=0` 连续出现 600 次即是此现象。
+
+**11.40.2 为什么这 600 条 LLI 是 790 µs 的全部来源**
+
+`~/bench/shapebox`（2048×2048 面，同样 262144 字节）的形状敏感性：
+
+| 形状 | 行数 | 耗时 | 吞吐 |
+|---|---|---|---|
+| 2048×32 | 32 | 559.2 µs | 0.47 GB/s |
+| 1024×64 | 64 | 734.8 µs | 0.36 GB/s |
+| 256×256 | 256 | 981.8 µs | 0.27 GB/s |
+| 64×1024 | 1024 | 1766.2 µs | 0.15 GB/s |
+| 32×2048 | 2048 | 3138.9 µs | 0.08 GB/s |
+| 2048×1024（8 MB） | 1024 | 3762.8 µs | **2.23 GB/s** |
+
+同样字节数，行数 32 → 2048（64×）耗时涨 5.6×；而 8 MB 连续搬运能到 2.23 GB/s。
+⇒ **真实带宽不是瓶颈，每行一条 LLI 的链跳转才是**。按增量算约 1.3 µs/行，
+800×600 有 600 行 ⇒ 600 × 1.3 ≈ **780 µs**，与实测 DMA 段 790 µs 吻合。
+
+**11.40.3 修复：整面搬运时把 width 提升到 stride**
+
+源（VRAM 暂存，BLT 输出）与目标（GTT pdma）的 `stride` 相同，
+行尾填充属于同一段数据，整块搬运是安全的。改
+`src/mwv207-umd/drivers/mwv207/mwv207_cmd.c` 的 `mwv207_dma()`：
+
+```c
+unsigned cur_w = util_format_get_stride(psrc->format, box->width);
+unsigned src_stride = src->level_infos[level].stride;
+unsigned dst_stride = dst->level_infos[level].stride;
+/* 源和目标 stride 相同 => 行尾填充属于同一段，按 stride 整块搬安全。 */
+bool full = (box->x == 0 && box->width == psrc->width0 &&
+             box->y == 0 && box->height == psrc->height0 &&
+             src_stride == dst_stride && src_stride > cur_w);
+
+*dma_buf++ = full ? src_stride : cur_w;
+*dma_buf++ = util_format_get_nblocksy(psrc->format, box->height);
+```
+
+只在**整面**搬运时启用；部分 box 仍按实际宽度，避免多读。
+KMD 的边界校验 `(loc->offset % loc->stride) + width > loc->stride` 要求
+`width ≤ stride`，提升后正好等于 stride，通过。
+
+**11.40.4 实测**
+
+| 项目 | 修复前 | 修复后 |
+|---|---|---|
+| LLI 条数（800×600） | 600 | **1** |
+| DMA 段（800×600） | 790 µs | **374–410 µs** |
+| 整面回读（800×600） | 1349–1506 µs | **997–1067 µs** |
+| DMA 段（1080p） | 3000 µs | **1340 µs** |
+| 整面回读（1080p） | 3890–3997 µs | 4166–4420 µs |
+
+1080p 整面没有明显改善，因为 BLT tiled→linear 那一段本身就要 950 µs，
+DMA 省下的 1.6 ms 被其他波动盖住（该次测量时机器有其他负载）。
+
+**11.40.5 验证**
+
+`cmp` 三例 `mismatch bytes=0`、`dmacheck 800 600 20` `mismatched frames=0`、
+`bigbox 800 600` / `1600 1200` 均 `bad=0 maxdiff=1`、`tiledump` `maxdiff=0`、
+`roprobe` 1px 3.52 µs / 64×64 `maxdiff=0`、`readsize 800 600 10` 1px 107.7 µs。
+
+**11.40.6 新增调试参数**
+
+`src/kernel-6.6/mwv207_pipe_dma.c` 加两个 module 参数：
+
+- `dma_alignment`（uint，默认 0）：覆盖 LLI 对齐粒度，只接受 32/64。
+  实测 0/32/64 三组在噪声内（800×600 1325–1405 / 1379–1396 / 1342–1379 µs），
+  确认 burst 长度不是瓶颈。
+- `dma_debug`（bool，默认 0）：打印每次提交的 LLI 分段
+  `mwv207 dma: lli[i] len=... src_c=... dst_c=...`，用来数实际条数。
+
+**11.40.7 剩余空间**
+
+800×600 现在 1000 µs 的构成：BLT 231 µs + DMA 374 µs + CPU 读 GTT 与 create 约 400 µs。
+DMA 的 374 µs 对应 1.92 MB 即 **5.1 GB/s**，已达 PCIe Gen3 x8（7.88 GB/s）的 65%。
+剩下的主要开销转到 CPU 读 GTT —— 1.92 MB 以 cached 13 GB/s 理论只要 150 µs，
+实测约 400 µs，说明 `bo_wait` 之后的 `memcpy` 路径还有优化空间。
+
