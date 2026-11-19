@@ -9,6 +9,7 @@
 | 离屏 1.48× 差距 | **不存在**，是 glmark2 跨栈口径幻觉（§11.27） | 14c3027 |
 | 回读慢根因 | 硬件做**整面转换**，矩形 box 无效；速率 0.39 Gpx/s，厂商 1.8 Gpx/s（§11.28） | 6f3141c |
 | verify 脚本假失败 | 探针 XMapRaised + 每帧提升 + 3 次重试，连跑 3/3 PASS=4 | a80d96d |
+| 小 box CPU 定点回读 | 已实现并装机，像素级 0 差异；1px@800×600 1.58 ms→107 µs（§11.29） | 001c55a |
 | DDX overlay 零拷贝 | 正常，`plane 35 crtc=crtc_0 fb>0` | — |
 
 已证伪、**不要重复**：D5 三窥孔（§11.25）、GPU 提频、带宽饱和论（§11.18）、
@@ -17,7 +18,11 @@ overlay 快于拷贝（§11.23）、KMD async 提交（§11.22）、CRTC_GET_SEQ
 
 ## 二、要做的（按顺序）
 
-### ① 小 box 走 CPU 定点读取（收益确定，优先）
+### ① 小 box 走 CPU 定点读取（✅ 已完成 2026-11-19，见 §11.29）
+
+结果：`MWV207_READBACK_FAST`（默认开）=1 时，面积 ≤64×64 的纯读映射直接按 tile 布局
+在 CPU 反平铺；`cmp`/`tiledump`/`tsprobe` 像素级全 0 差异；1px@800×600 1.58 ms→107 µs。
+以下为原始任务描述，留档：
 
 - 落点：`src/mwv207-umd/drivers/mwv207/mwv207_resource.c` 的 `mwv207_transfer_map()` READ 分支
 - 逻辑：box 面积 < 阈值（建议 64×64）且源 `mode == MWV207_SUPERTILED` 时，
@@ -56,9 +61,9 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 ## 四、当前现场
 
 - 栈：OSS 用户态 + OSS KMD（`srcversion=9D3D71003D52962440CEAFE`）；X `:0`；lightdm active；systemd running
-- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `4887f266832b5b2608b5d5a1641e5ed9`（与构建树一致、插桩已清）
+- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `c2d1f43758e4e77b8aefa05db92a045b`（与构建树一致、含 §11.29 快速路径、插桩已清）
 - DDX `mwv207oss_drv.so` md5 `925e4577e8cd1820a0a78dfafb768f9d`（最新）
-- git：HEAD `a80d96d`，工作树干净；文档 2082 行
+- git：代码 `001c55a` + 文档提交（本条），工作树干净；文档已追加 §11.29
 
 ## 五、硬约束
 

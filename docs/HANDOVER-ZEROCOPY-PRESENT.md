@@ -2080,3 +2080,107 @@ mwv207-readdbg: box=1x1+0+0 wait=0.108 alloc=0.008 blit_emit=0.013 wait2=1.448 t
 若确认硬件只支持整面 untile，则改为对小 box 走 CPU 侧按 tile 定位的定点读取
 （1 个 tile 内），并保留 `MWV207_READBACK_FAST=0` 回退开关。
 无论走哪条，都需要像素级比对验证（可用 `tests/shader-peephole/peep.c` 的 EGL surfaceless 环境）。
+
+### 11.29 小 box 回读改为 CPU 定点反平铺：1 像素 @800×600 1.58 ms → ~110 µs（2026-11-19）
+
+§11.28 的结论是硬件只做整面 tiled→linear、且速率只有 0.39 Gpx/s。既然矩形 box
+对硬件无效，1 像素回读的代价永远等于整面转换，那么**小块回读就不要再经过硬件**：
+按 tile 布局在 CPU 上直接算出目标像素在 tiled BO 里的地址并 `memcpy` 出来。
+
+#### 11.29.1 实现
+
+- 落点：`src/mwv207-umd/drivers/mwv207/mwv207_resource.c`
+  - `#define MWV207_READBACK_FAST_MAX_PIXELS (64u * 64u)`
+  - `mwv207_readback_fast_copy()`：按 4×4 tile 定位并逐组 `memcpy`
+  - `mwv207_transfer_map_fast()`：命中则在 `malloc` 的 CPU 缓冲里给出反平铺结果
+  - `mwv207_transfer_map()` READ 分支在 `mwv207_wait_resource()`（`mwv207_submit` +
+    `bo_wait`）之后尝试 fast 路径；`mwv207_transfer_unmap()` 开头 `free(fast_buf)` 直接返回
+- `struct mwv207_transfer`（`include/mwv207_resource.h`）增加 `void *fast_buf`
+- 开关：`MWV207_READBACK_FAST=0` 关掉（风格同 `MWV207_STAGING_REUSE`），默认开
+
+命中条件（任何一条不满足就退回原 GPU staging+blit，正确性优先）：
+
+| 条件 | 理由 |
+|---|---|
+| `PIPE_MAP_READ` 且无 `PIPE_MAP_WRITE` / `PIPE_MAP_UNSYNCHRONIZED` | 只处理纯读、且已同步 |
+| `res->mode == MWV207_SUPERTILED` | 线性/未平铺资源不需要反平铺 |
+| `!res->linear && !res->need_decompress && !res->sync_needed` | scanout 线性影子有双向同步状态，不赌 |
+| `!res->ts.enable` | 见 11.29.2：fast-clear 未落盘时 tiled 内存是旧内容 |
+| 2D、单层、无 MSAA、非 128-bit、`level==0`、`box->z==0 && depth==1` | 布局公式只按这个形态推导的 |
+| `util_format_get_blocksize(format) == 4` | 公式按 4 B/px（4×4 tile = 64 B）推的 |
+| 面积 ≤ 4096 px（64×64） | 更大的 box CPU 逐行 gather 不划算，仍走 GPU |
+| `lvl->stride >= 256 && !(lvl->stride & 255)`，box 在 `alloced_width/height` 内 | 块行跨距必须是 256 B 的整数倍 |
+
+`mwv207_wait_resource()` 里已经 `mwv207_submit(ctx, NULL, true)` 把在途批次全部提交并等
+bo idle，所以 CPU 读到的一定是 GPU 写完之后的内容；重复回读同一 BO 时
+`bo->logical` 已缓存 mmap、`bo_unmap` 是空操作，不再付 mmap 成本。
+
+#### 11.29.2 tile 布局与 tile status 语义（实测推导）
+
+方法：在 `transfer_map` 里临时加 `MWV207_TILED_DUMP` 插桩，把第一个 READ 映射的 tiled
+资源连同 TS BO 一起 dump 出来；再用固定 shader（`R=x/255, G=y/255, B=0, A=1`）渲染
+256×256 RGBA8，把每个 4 B 字的位偏移和参考像素做全量匹配（65536/65536 唯一命中）。
+
+- 元数据：`stride=1024, alloc=256×256, size=262144, mode=2, ts_layer=512 B, compfmt=3`
+- 像素偏移（256 宽、4 B/px，`blocksize=4`）：
+
+```
+off = 16384*((y>>6)*(stride/256) + (x>>6))     // 64×64 块，块内行主序，块行跨距 stride*64
+    + 4096*(((x>>5)&1) + 2*((y>>5)&1))         // 32×32
+    + 1024*(((x>>4)&1) + 2*((y>>4)&1))         // 16×16
+    +  256*(((x>>3)&1) + 2*((y>>3)&1))         //  8×8
+    +   64*(((x>>2)&1) + 2*((y>>2)&1))         //  4×4
+    +    4*((y&3)*4 + (x&3))                   // 4×4 内部像素行主序
+```
+
+  即 64→32→16→8→4 的 2×2 四叉树递归，权重 16384/4096/1024/256/64。
+  验证样本：(4,0)=64、(8,0)=256、(16,0)=1024、(32,0)=4096、(64,0)=16384、(0,32)=8192、
+  (0,64)=65536、(64,64)=81920。
+- TS：每层 512 B = 1024 个 8×8 px 压缩块 × 4 bit，块内 Z-order 下标
+  （`idx = 64*((y>>6)*(stride/256)+(x>>6)) + 16*((bx>>2)&1) + 32*((by>>2)&1) + 4*((bx>>1)&1) + 8*((by>>1)&1) + (bx&1) + 2*(by&1)`）。
+  clear 之后全 1、被绘制的块变 4；**所有实测场景下像素数据始终是未压缩的平铺明文**，
+  GPU 回读结果与明文逐字节一致（包括 clear 过的表面）。
+- `ts.enable == true` 时不安全：`mwv207_clear_image()`（`mwv207_blit.c:354`）在
+  clear mask 全 1 时只写 `ts->clear_values` 并置 `ts.enable=true`，此时 tiled 像素内存是
+  旧内容；`mwv207_draw.c:1096`（绑定 RT）和 `mwv207_blit.c:473/1216`（拷贝）会先调
+  `mwv207_disable_tile()`（`mwv207_blit.c:840`）把 clear 值落盘并清 `ts.enable`。
+  所以 fast 路径以 `!ts.enable` 为闸门，其余情况交给 GPU 解析 fast-clear。
+
+#### 11.29.3 像素级验证（全部 PASS）
+
+新增 `tests/perf-probes/cmp.c`（综合比对）与 `tests/perf-probes/roprobe.c`（读写混合 + 计时），
+沿用 `tests/perf-probes/tiledump.c`、`tsprobe.c`：
+
+- `cmp`：800×600 RGBA8、800×600 以 `GL_BGRA` 读、1024×768，每个 case 200 个随机 1 px +
+  12 个随机 64×64 + 24 个随机 16×16 与整面 `glReadPixels` 参考比对 ⇒ 三个 case 全部
+  `mismatch bytes=0`
+- `tiledump`：15 个 box（含 1 px、奇数偏移、跨 64 块边界）与整面参考比对 ⇒ 15/15 `maxdiff=0`
+- `tsprobe`：clear 红 / 局部绘制 / clear 绿 / clear 蓝+局部绘制 四个场景，像素值与
+  `MWV207_READBACK_FAST=0` 结果完全一致（`ff0000ff`、`161600ff`、`00ff00ff`、`222200ff`）
+- `roprobe`：64×64 @(13,29) 与整面参考比对 `maxdiff=0`；`MWV207_READBACK_FAST=0` 与 `1` 输出一致
+
+#### 11.29.4 性能（`readsize`，draw + 读 1 像素，10 帧均值）
+
+| 表面 | FAST=0（原） | FAST=1（新） | 倍数 |
+|---|---|---|---|
+| 64×64 | 251.4 µs | 21.3 µs | 11.8× |
+| 256×256 | 297.7 µs | 32.6 µs | 9.1× |
+| 512×512 | 799.5 µs | 66.4 µs | 12.0× |
+| 800×600 | 1544.5 µs | 107.1 µs | 14.4× |
+| 1024×1024 | 2899.8 µs | 202.1 µs | 14.4× |
+| 1920×1080 | 5439.6 µs | 382.5 µs | 14.2× |
+
+`roprobe` 纯读（不含 draw）：1 px @800×600 **1412 µs → 3.6–10 µs**；64×64
+**1667 µs → ~290 µs**；100×100（>4096 px，仍走 GPU）不变 ~1900 µs。
+FAST=1 时剩余成本 ≈ 250 µs 固定 + 每 1000 px 0.2 µs，即 5 Gpx/s 的 CPU 侧带宽，已接近内存上限。
+
+#### 11.29.5 尚未解决 / 下一步
+
+> 提交：`001c55a`（UMD + `tests/perf-probes/cmp.c`/`roprobe.c`）。
+
+- `clear + draw + 读 1 px` @800×600 在 FAST=1 下仍 **~1.47 ms**：clear 置 `ts.enable=true` 后
+  draw 触发整面 `mwv207_disable_tile()` 落盘，代价与回读无关。要让这条也快，得让
+  `disable_tile` 只落盘被绘制的块（TS nibble 已知）+ 让 clear 直接写像素，属独立优化。
+- box > 4096 px 仍走 GPU 整面转换；`readsize` 里 64×64 以上之所以也变快，是因为
+  「读 1 px」的 box 本身是 1 px（阈值看的是 box 面积，不是表面面积）。
+- 整面截图/录屏仍受 §11.28 限制，需要 ③ 的反汇编结论（硬件矩形 untile）。
