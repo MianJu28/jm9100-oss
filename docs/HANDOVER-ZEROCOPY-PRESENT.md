@@ -2601,3 +2601,21 @@ u64 len = cursor->line_pos + cursor->width - cursor->cur_pos;
 - 部署坑：`tools/dkms-sync.sh` 只装 `updates/dkms/mwv207.ko`，**不会**重建 initramfs；
   重启时内核从 initramfs 里的旧副本加载，`/sys/module/mwv207/srcversion` 不变。必须
   `sudo update-initramfs -u -k $(uname -r)` 再重启。
+\n
+#### 11.35.6 GTT 物理页连续性假设被证伪（2026-11-19）
+
+为验证「DMA 慢是因为 GTT 目标的物理页碎片让段长被截断」，在 UMD 里加了实验开关
+`MWV207_READBACK_PDMA_VRAM=1`：把 DMA 目标从 GTT 换成 VRAM（物理连续、不走页表）。
+同一张 800×600 面、1.92 MB：
+
+| 目标 | DMA 等待 |
+|---|---|
+| GTT（默认） | 666 / 691 / 746 / 798 / 816 / 826 µs |
+| VRAM（连续） | 616 / 627 / 642 / 656 / 764 / 833 µs |
+
+两者在噪声范围内相同 ⇒ **碎片不是瓶颈**，`pipe_dma` 引擎本身就只有 ≈2.7–2.9 GB/s。
+这个开关只用于测量（CPU 读 VRAM 是 WC，约 0.18 GB/s，整面读出会掉到 8.4 ms），默认关闭。
+
+顺带确认的代价结构（1.92 MB）：BLT tiled→linear 216 µs + DMA linear→GTT ~700 µs
+（其中约 100 µs 是完成 worker 的睡眠轮询量子，`usleep_range(50, 200)`）+ CPU 读 150–300 µs。
+\n

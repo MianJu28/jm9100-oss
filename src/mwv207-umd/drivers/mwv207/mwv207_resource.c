@@ -788,6 +788,15 @@ mwv207_transfer_map(struct pipe_context *pctx,
          templ.bind |= PIPE_BIND_LINEAR;
          templ.flags |= (PIPE_RESOURCE_FLAG_DRV_PRIV<<2);
 
+         /* 实验开关: 把 DMA 目标放到 VRAM(物理连续、不走 GTT 页表), 用来
+          * 量化 GTT 物理页碎片对拷贝速率的影响。CPU 读 VRAM 是 WC(0.18
+          * GB/s), 所以只适合量 DMA 时间, 不是可用的默认路径。 */
+         static int rb_pdma_vram = -1;
+         if (rb_pdma_vram < 0)
+            rb_pdma_vram = debug_get_bool_option("MWV207_READBACK_PDMA_VRAM", false);
+         if (rb_pdma_vram)
+            templ.flags |= (PIPE_RESOURCE_FLAG_DRV_PRIV<<3);
+
          /* 回读缓冲同样复用 retire 环里的同尺寸条目。实测（4 MB、
           * 1024x1024 RGBA8）复用只快 5-8% —— 这段路主要卡在本机内存读
           * 带宽（约 2 GB/s）和 DMA 引擎（约 2.5 GB/s）上，不是分配开销；
@@ -797,7 +806,7 @@ mwv207_transfer_map(struct pipe_context *pctx,
          if (rb_reuse < 0)
             rb_reuse = debug_get_bool_option("MWV207_READBACK_REUSE", true);
          struct pipe_resource *rb_cached = NULL;
-         if (rb_reuse) {
+         if (rb_reuse && !rb_pdma_vram) {
             for (unsigned i = 0; i < ARRAY_SIZE(ctx->retired_staging); i++) {
                struct pipe_resource *cur = ctx->retired_staging[i];
 
