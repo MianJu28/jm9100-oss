@@ -61,9 +61,9 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 ## 四、当前现场
 
 - 栈：OSS 用户态 + OSS KMD（`srcversion=9D3D71003D52962440CEAFE`）；X `:0`；lightdm active；systemd running
-- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `c2d1f43758e4e77b8aefa05db92a045b`（与构建树一致、含 §11.29 快速路径、插桩已清）
+- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `23034e88e9174f5c96d64c44187edd82`（与构建树一致、含 §11.29 快速路径 + §11.30 fast-clear 落盘、插桩已清）
 - DDX `mwv207oss_drv.so` md5 `925e4577e8cd1820a0a78dfafb768f9d`（最新）
-- git：代码 `001c55a` + 文档提交（本条），工作树干净；文档已追加 §11.29
+- git：代码 `001c55a` + §11.30 提交（本条），工作树干净；文档已追加 §11.29、§11.30
 
 ## 五、硬约束
 

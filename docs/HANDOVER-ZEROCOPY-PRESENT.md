@@ -2184,3 +2184,66 @@ FAST=1 时剩余成本 ≈ 250 µs 固定 + 每 1000 px 0.2 µs，即 5 Gpx/s �
 - box > 4096 px 仍走 GPU 整面转换；`readsize` 里 64×64 以上之所以也变快，是因为
   「读 1 px」的 box 本身是 1 px（阈值看的是 box 面积，不是表面面积）。
 - 整面截图/录屏仍受 §11.28 限制，需要 ③ 的反汇编结论（硬件矩形 untile）。
+
+### 11.30 clear 之后的 1 px 回读：先落盘 fast-clear，再走 CPU 定点读：1.6 ms → ~0.13–0.26 ms（2026-11-19）
+
+§11.29 把「没有 fast-clear 挂起」的小 box 回读降到 100 µs 级，但真实帧序列里最常见的是
+「先 `glClear`、再画、再读回」，这条路径当时仍是 1.5 ms 级，原因是 fast 路径被
+`ts.enable` 挡回 GPU 整面转换。
+
+#### 11.30.1 根因：clear 把 ts.enable 置起来，之后没人放下去
+
+- `mwv207_clear_image()`（`src/mwv207-umd/drivers/mwv207/mwv207_blit.c:354`）在
+  `clear_masks[0]==clear_masks[1]==0xFFFFFFFF` 且 `ts.bo` 存在时置
+  `dst->ts.enable = true`，像素内存不写（只记 `ts->clear_values`）。
+- `mwv207_disable_tile()`（`mwv207_blit.c:840`）负责把 clear 值落盘并清 `ts.enable`，
+  但它只在**绑定 render target**（`mwv207_draw.c:1096`）和拷贝（`mwv207_blit.c:473`/
+  `1216`）时被调用，**不是每次 draw 都调**。
+- 结果：一帧里出现的「clear → draw → `glReadPixels`」，draw 时 RT 早已绑定，不会再触发
+  `disable_tile`，于是 `ts.enable` 一直是 true，哪怕只读 1 像素，`mwv207_transfer_map()`
+  也会退到 GPU 的整面 tiled→linear（§11.28：0.39 Gpx/s，800×600 约 1.6 ms）。
+- 交叉验证：`clear+draw+glFinish` 只要 ~137 µs，加上 1 px 读就变 1.7 ms；fast 路径日志
+  每次都是 `reject ts.enable res=… 800x600 lvl=0 box=0,0 1x1 stride=3328`。
+
+#### 11.30.2 修复：读之前主动落盘（约 12 行）
+
+`mwv207_transfer_map_fast()` 里把原来的「`ts.enable` 直接放弃」改成先解析再读：
+
+```c
+if (res->ts.enable) {
+   mwv207_disable_tile(mwv207_context(pctx), res);   /* 只发一次整面 self-copy */
+   mwv207_wait_resource(pctx, &res->base);           /* 等 GPU 落盘完成 */
+}
+```
+
+之后按 §11.29 的 CPU 定点反平铺读取。语义与 `mwv207_flush_resource()`
+（`mwv207_resource.c:412` 对 `ts.enable` 调 `disable_tile`）一致：fast-clear 只是把 clear
+值记在 TS 里，落盘后像素内存就是真实平铺数据。`disable_tile` 本身 CPU 侧 0.3–2 µs
+（只发命令），GPU 侧整面 self-copy 实测 130–400 µs @800×600，仍远小于整面 untile 的
+1.6 ms。没有新增开关，仍受 `MWV207_READBACK_FAST` 控制。
+
+#### 11.30.3 验证（全部 PASS）
+
+- `cmp`：三个 case 全部 `mismatch bytes=0`
+- `tiledump`：15/15 `maxdiff=0`
+- `tsprobe`：clear 红 / 局部绘制 / clear 绿 / clear 蓝+局部绘制，像素值与 FAST=0 完全一致
+- 新增 `tests/perf-probes/tsdraw.c`：分离「clear / draw / clear+draw / 两次 draw」四种
+  序列的 1 px 回读代价，并打印读到的像素（`0000ffff`=clear 色、`ff8040ff`=绘制色）
+
+#### 11.30.4 性能（`tsdraw`，800×600，3 帧/组，min-of-3）
+
+| 序列（每次都读 1 px） | FAST=0 | FAST=1 |
+|---|---|---|
+| 只 clear + 读 | 1572–1780 µs | 125–151 µs |
+| 只 draw + 读 | 1545–1783 µs | 111–118 µs |
+| clear + draw + 读 | 1601–1672 µs | 206–260 µs |
+
+`readsize` 不受影响（它不 clear，本来就走 fast 路径）：800×600 106.9–115 µs、
+1920×1080 381–391 µs，与 §11.29.4 一致。
+
+#### 11.30.5 仍可继续
+
+- 落盘仍是**整面** self-copy。若 ③ 的反汇编能证明硬件支持矩形 untile / 窗口化落盘，
+  这里可以从 130–400 µs 再降一个量级。
+- 测量注意：机器上有 `browser360`/`firefox`/`glmark2` 抢 GPU 时数字会 3–4× 失真
+  （本次实测就先被一个遗留 `glmark2` 带偏过），跑分前先 `ps` 确认。
