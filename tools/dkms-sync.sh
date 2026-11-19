@@ -74,6 +74,16 @@ echo "== dkms install $pkg/$ver --force"
 dkms install -m "$pkg" -v "$ver" --force
 depmod -a
 
+# initramfs 里打包的 mwv207.ko 才是重启时实际加载的那份：只装
+# /lib/modules/.../updates/dkms/mwv207.ko 而不重建 initramfs，重启后仍在跑旧模块
+# （2026-11-19 实测：dkms-sync 后首次重启 srcversion 没变，update-initramfs 之后才生效）。
+if command -v update-initramfs >/dev/null 2>&1; then
+   echo "== update-initramfs -u -k $(uname -r)"
+   if ! update-initramfs -u -k "$(uname -r)" >/dev/null 2>&1; then
+      echo "   [WARN] update-initramfs 失败：重启后可能仍加载 initramfs 里的旧模块"
+   fi
+fi
+
 ko="$(modinfo -n mwv207 2>/dev/null || true)"
 if [ -n "$ko" ]; then
    # 供 switch-mwv207.sh 的 stack 状态检测使用：updates 里的 .ko 被删掉时靠它认版本

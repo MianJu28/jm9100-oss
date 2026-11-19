@@ -28,7 +28,8 @@
 #   sudo ./switch-mwv207.sh check                 # 两层一起预检
 #   sudo ./switch-mwv207.sh verify                # 两层一起自检
 #
-#   sudo ./switch-mwv207.sh umd install           # 装用户态载荷并切换 (会重启 lightdm)
+#   sudo ./switch-mwv207.sh umd install           # 装用户态载荷 + 自建 DDX/Xorg 核心并切换 (会重启 lightdm)
+#   sudo ./switch-mwv207.sh umd install --no-ddx  # 只换 UMD, 不动 DDX/Xorg 核心
 #   sudo ./switch-mwv207.sh umd rollback [--no-restart]
 #   sudo ./switch-mwv207.sh umd {check|verify|status}
 #   sudo ./switch-mwv207.sh umd watchdog          # (内部) 看门狗循环
@@ -49,7 +50,7 @@
 #   sudo ./switch-mwv207.sh vendor rollback       # 回到 OSS 栈并点亮桌面
 #   sudo ./switch-mwv207.sh vendor test           # 后台: 切换→自检→自动回滚 (桌面被杀也不怕)
 #
-#   sudo ./switch-mwv207.sh all install [--force] # 两层一起切, lightdm 只停一次
+#   sudo ./switch-mwv207.sh all install [--force] [--no-ddx] # 两层一起切, lightdm 只停一次
 #      阶段 1 放置文件(不动桌面) → 阶段 2 停一次 lightdm 换 KMD →
 #      阶段 3 拉起 lightdm 并自检。分开执行 umd install + kmd install
 #      会导致桌面被杀两次、登录态丢两次, 故不要用两个命令代替。
@@ -129,6 +130,75 @@ DRI_LINK="/usr/local/lib/aarch64-linux-gnu/dri/mwv207_dri.so"
 # Xorg 的 AIGLX/glamor 只在 /usr/lib/aarch64-linux-gnu/dri 找驱动；缺这条软链时
 # Xorg.0.log 会报 "(EE) AIGLX error: dlopen of .../mwv207_dri.so failed"。
 AIGLX_LINK="/usr/lib/aarch64-linux-gnu/dri/mwv207_dri.so"
+
+# 自建 DDX (mwv207oss) 与打了 present overlay 补丁的 Xorg 核心 —— 由
+# tools/build-xddx.sh 从 src/xddx-mwv207 构建。换栈脚本负责一起装上/一起回滚,
+# 否则"切到 oss 栈"只换了 UMD, Present 仍走系统 modesetting + 拷贝路径
+# (2026-11-19 §11.31 的三处修复就落在这两个产物里)。
+DDX_MODULE="/usr/lib/xorg/modules/drivers/mwv207oss_drv.so"
+DDX_BACKUP="$DDX_MODULE.mwv207-bak"
+XORG_CORE_BIN="/usr/lib/xorg/Xorg"
+XORG_CORE_BACKUP="$XORG_CORE_BIN.mwv207-bak"
+DDX_CONF="/usr/share/X11/xorg.conf.d/10-mwv207-oss.conf"
+
+# sudo 下 $HOME 是 /root, 构建树通常在发起用户的 home (admin/xsrc)
+invoking_home() {
+    local u="${SUDO_USER:-$(id -un)}" h=""
+    h=$(getent passwd "$u" 2>/dev/null | cut -d: -f6)
+    [ -n "$h" ] || h="$HOME"
+    echo "$h"
+}
+xddx_src() { echo "${XORG_SRC:-$(invoking_home)/xsrc}"; }
+xddx_mod() { echo "$(xddx_src)/build-glx/hw/xfree86/drivers/mwv207oss/mwv207oss_drv.so"; }
+xddx_core() { echo "$(xddx_src)/build-glx/hw/xfree86/Xorg"; }
+
+# 装上自建 DDX + Xorg 核心 (幂等; 已在位则 build-xddx.sh 只覆盖不重备份)
+umd_install_ddx() {
+    local mod core
+    mod=$(xddx_mod); core=$(xddx_core)
+    if [ ! -f "$mod" ] || [ ! -f "$core" ]; then
+        log "[WARN] 未找到自建 DDX/Xorg 产物: $(dirname "$(dirname "$mod")")"
+        log "       跳过 DDX 安装 (UMD 已部署)。要补装: XORG_SRC=$(xddx_src) ./tools/build-xddx.sh --install"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将安装 DDX $mod -> $DDX_MODULE"
+        log "[dry-run] 将安装 Xorg 核心 $core -> $XORG_CORE_BIN (present overlay 补丁)"
+        return 0
+    fi
+    log "==== 安装自建 DDX + Xorg 核心 (源: $(xddx_src)) ===="
+    if XORG_SRC="$(xddx_src)" "$WORKDIR/tools/build-xddx.sh" --install-only; then
+        log "DDX/Xorg 核心已安装 (md5 $(md5sum "$DDX_MODULE" 2>/dev/null | cut -d" " -f1))"
+    else
+        log "[WARN] DDX 安装失败 —— UMD 已部署, 继续 (Present 仍走系统 modesetting)"
+    fi
+}
+
+# 只读报告: 自建 DDX / 核心是否在位、是否比构建树旧
+report_ddx_state() {
+    local mod core i j
+    mod=$(xddx_mod); core=$(xddx_core)
+    if [ -f "$DDX_MODULE" ]; then
+        i=$(md5sum "$DDX_MODULE" 2>/dev/null | cut -d" " -f1)
+        if [ -f "$mod" ]; then
+            j=$(md5sum "$mod" 2>/dev/null | cut -d" " -f1)
+            if [ "$i" = "$j" ]; then
+                echo "  [OK] DDX mwv207oss_drv.so 与构建树一致 ($i)"
+            else
+                echo "  [WARN] DDX 已装 ${i:0:12} ≠ 构建树 ${j:0:12} —— 跑 sudo ./switch-mwv207.sh umd install 更新"
+            fi
+        else
+            echo "  [OK] DDX mwv207oss_drv.so 在位 ($i; 构建树 $(xddx_src)/build-glx 不存在)"
+        fi
+    else
+        echo "  [WARN] 未装自建 DDX —— X 走系统 modesetting, Present 全走拷贝路径"
+        echo "         补装: XORG_SRC=$(xddx_src) ./tools/build-xddx.sh --install"
+    fi
+    [ -f "$DDX_CONF" ] && echo "  [OK] xorg 配置 $DDX_CONF 在位" || echo "  [WARN] 缺 $DDX_CONF (X 不会选 mwv207oss)"
+    if [ -f "$XORG_CORE_BACKUP" ]; then
+        echo "  [OK] Xorg 核心备份在位: $(basename "$XORG_CORE_BACKUP")"
+    fi
+}
 VA_LINK="/usr/lib/aarch64-linux-gnu/dri/mwv207_drv_video.so"
 VDPAU_LINK="/usr/lib/aarch64-linux-gnu/vdpau/libvdpau_mwv207.so.1"
 
@@ -401,6 +471,9 @@ umd_check() {
     else
         echo "  [WARN] 未找到 $gmod (glamor 不可用)"
     fi
+
+    # 自建 DDX / Xorg 核心 —— 换栈时必须与 UMD 同步, 否则 Present 路径对不上
+    report_ddx_state
 
     # 部署目录可写性 —— deepin 不可变根会把 /usr 挂成 ro overlay,
     # VA/VDPAU/DRI-glVND 目录不可写则 install 必失败 (03:24 实测 vdpau ln 报错)
@@ -776,8 +849,14 @@ umd_activate() {
 
 umd_install() {
     need_root "umd install"
-    local force=0
-    [ "${1:-}" = "--force" ] && force=1
+    local force=0 no_ddx=0 a
+    for a in "$@"; do
+        case "$a" in
+            --force)  force=1 ;;
+            --no-ddx) no_ddx=1 ;;
+            *)        die "未知参数: $a (支持 --force / --no-ddx)" ;;
+        esac
+    done
     # 先停桌面再换库：umd_deploy 会 rm -rf 目标目录再拷贝，已加载的库靠旧 inode
     # 存活，但拷贝窗口内的 lazy dlopen 会撞上缺失/半拷贝的文件。
     # 停不下来也继续 —— 只是重新变成"边跑边换"。
@@ -786,6 +865,9 @@ umd_install() {
         lightdm_stop_wait 40 || true
     fi
     umd_deploy_files "$force"
+    # DDX + Xorg 核心一起装 —— 只换 UMD 的话 Present 仍走系统 modesetting:
+    # 窗口态多一次整帧拷贝, 全屏也不会走主平面 flip (§11.31/§11.32)
+    [ "$no_ddx" = 1 ] || umd_install_ddx
     umd_activate
 }
 
@@ -845,6 +927,11 @@ umd_do_rollback() {
     # "装前已存在"状态再次破坏 (2026-10-21 10:19 实证: 装前手动部署态被恢复后
     # 又被 rm 掉, 只剩 DRI_LINK 悬垂指向已删除的 INST_DIR)。此处只清瞬态文件。
     rm -f "$STAMP" 2>/dev/null
+    # 自建 DDX / Xorg 核心也要还原, 否则回滚后仍在跑我们的 DDX (与系统 UMD 不匹配)
+    if [ -f "$DDX_BACKUP" ] || [ -f "$XORG_CORE_BACKUP" ] || [ -f "$DDX_CONF" ]; then
+        log "还原系统 DDX / Xorg 核心..."
+        XORG_SRC="$(xddx_src)" "$WORKDIR/tools/build-xddx.sh" --rollback || log "[WARN] DDX 回滚失败, 请手动检查 $DDX_MODULE"
+    fi
     ldconfig
     echo "system-restored $(date '+%F %T') reason=$reason" > "$STATE_FILE"
     systemctl stop mwv207-oss-watchdog 2>/dev/null || true
@@ -2458,8 +2545,13 @@ stack_menu() {
 # 若反过来先 umd install 再 kmd install, 桌面会被杀两次、登录态丢两次。
 all_install() {
     need_root "all install"
-    local force=0
-    for a in "$@"; do [ "$a" = "--force" ] && force=1; done
+    local force=0 no_ddx=0 a
+    for a in "$@"; do
+        case "$a" in
+            --force)  force=1 ;;
+            --no-ddx) no_ddx=1 ;;
+        esac
+    done
 
     # 唯一改动系统的动作是 umd_deploy_files / kmd_place_module 里的文件操作,
     # 它们不走统一的 run(); 不像 kmd install 有 kmd_dryrun 分支, 这里必须显式拦。
@@ -2467,6 +2559,7 @@ all_install() {
         log "==== all install (--dry-run, 不改动系统) ===="
         log "阶段 1a  kmd_place_module : 构建 src/kernel-6.6, 备份内建 .ko, 放到 updates/dkms, depmod"
         log "阶段 1b  umd_deploy_files : 备份快照, 部署载荷到 $INST_DIR, ldconfig 优先, 软链, ICD/env"
+        [ "$no_ddx" = 1 ] || log "阶段 1c  umd_install_ddx  : 装自建 DDX + 打了 present overlay 补丁的 Xorg 核心"
         log "阶段 2   stop_display (仅此一次) + kmd_reload_module (modprobe -r / modprobe)"
         log "阶段 3   umd_activate : 起看门狗, 重启 lightdm, 等 glamor, umd_verify"
         log "阶段 4   kmd_verify"
@@ -2487,6 +2580,7 @@ all_install() {
     # --- 阶段 1: 只放文件 ---
     kmd_place_module
     umd_deploy_files "$force"
+    [ "$no_ddx" = 1 ] || umd_install_ddx
 
     # --- 阶段 2: 停一次 lightdm, 换 KMD 模块 ---
     stop_display

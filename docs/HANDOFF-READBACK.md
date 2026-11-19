@@ -68,6 +68,7 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 - DDX `mwv207oss_drv.so` md5 `8f9305e7ec743eabc961dc4043faf082`（overlay 默认关、全屏强制 flip、EBUSY 推迟完成）
 - **默认行为**：全屏 Present 走主平面 page flip；窗口态走 glamor 拷贝；零拷贝 overlay 需 `Option "OverlayEnable" "On"` 且只服务非全屏窗口
 - git：见本条提交，工作树干净；文档已追加 §11.29–§11.36；两栈基线在 `tests/perf-probes/results/{oss,vendor}-stack-20261119.txt`
+- 换栈入口已统一：`sudo ./switch-mwv207.sh umd install`（或 `all install`）现在同时装 UMD 载荷、自建 DDX `mwv207oss_drv.so` 与打了 present overlay 补丁的 Xorg 核心，回滚时一并还原；`--no-ddx` 可跳过。KMD 装完会重建 initramfs（否则重启仍加载旧模块）。当前载荷 `payload-50`（`24.1.2-fullstack-r40`）。
 
 ## 五、硬约束
 

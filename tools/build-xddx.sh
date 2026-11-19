@@ -8,6 +8,7 @@
 # 用法:
 #   ./tools/build-xddx.sh --build      只构建(-j 并行)，产物在 xserver 构建树里
 #   ./tools/build-xddx.sh --install    构建并安装到 /usr/lib/xorg/modules/drivers/
+#   ./tools/build-xddx.sh --install-only  只安装已有产物 (不重编; 供 switch-mwv207.sh 调用)
 #   ./tools/build-xddx.sh --rollback   卸载自建模块，恢复系统 modesetting
 #   ./tools/build-xddx.sh --status     查看当前安装状态
 #   ./tools/build-xddx.sh --test       只看产物(A)与系统(B)差异，不改系统
@@ -32,6 +33,7 @@ BACKUP=$INSTALLED.mwv207-bak
 CONF=/usr/share/X11/xorg.conf.d/10-mwv207-oss.conf
 CONF_BACKUP=$CONF.bak
 TARGET=hw/xfree86/drivers/mwv207oss/$MODULE
+INSTALL_ONLY=0
 # Present 核心补丁: 让非全屏窗口也能走 overlay 直扫(present 的版本 2 钩子)
 CORE_PATCH=$REPO/patches/xserver/0003-present-overlay-zero-copy.patch
 CORE_TARGET=hw/xfree86/Xorg
@@ -249,7 +251,8 @@ do_status() {
 }
 
 do_install() {
-    do_build
+    # --install-only: 换栈脚本里产品已经构建好, 不要在这里重编 (~3 min)
+    [ "$INSTALL_ONLY" = 1 ] || do_build
     need_sudo
     local out=$BUILD/$TARGET
 
@@ -358,6 +361,7 @@ do_test() {
 case "${1:---status}" in
     --build)    do_build ;;
     --install)  do_install ;;
+    --install-only) INSTALL_ONLY=1; do_install ;;
     --rollback) do_rollback ;;
     --status)   do_status ;;
     --test)     do_test ;;
