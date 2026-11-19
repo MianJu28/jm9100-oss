@@ -2509,3 +2509,35 @@ if (res->base.usage & PIPE_USAGE_STAGING)
   属性 flag，uapi 侧没有可调项。
 - DMA 引擎 2.5 GB/s 是否为硬上限尚未验证（命令格式见 `mwv207_cmd.c:258`，
   只有 src/dst addr+stride, width, height 六个参数）。
+
+#### 11.34.8 后续：单行 DMA 被内核校验挡住（一次差点混过去的静默错误）
+
+顺着「DMA 按行做、每行有 ~1.3 µs setup」的想法，试着把整行连续的传输（`src stride ==
+dst stride == 行字节数`，典型就是整面 `glReadPixels`）合并成一次 `width = 行字节 × 行数,
+height = 1` 的传输。
+
+代码一改，1080p 整面从 5.4 ms 掉到 2.9 ms，看起来很美——**但那是假象**：
+内核在 `mwv207_submit.c:448` 有
+
+```c
+if ((loc->offset % loc->stride) + width > loc->stride)
+   return -ERANGE;
+```
+
+即 DMA 命令的 `width` 不允许超过 `stride`。合并后 `width`（1.9 MB）远大于 `stride`
+（3.2 KB），提交直接被内核拒掉（`mwv207_drm_cmdbuf_commit: submit failed: -34`），
+DMA 根本没跑；`bo_wait` 因为等的是已完成的旧提交而立即返回（3 µs），读出来的是**上一帧
+的旧数据**。`bigread` / `readbench` / `cmp` 都不校验帧内容，所以完全看不出来。
+
+抓到它靠的是新写的 `tests/perf-probes/dmacheck.c`：每帧换一个唯一颜色、读回整面逐像素
+校验 `mismatch frames`。修好前 `832x600 frames=60 mismatched frames=60`，修好后 0。
+
+教训：这个驱动的「等待」对提交失败是静默的（提交失败只打一行日志，wait 立刻返回），任何
+走 GPU 拷贝的优化都必须用会**逐帧换内容**的探针验证，静态图案的探针（`bigbox`）抓不到。
+
+这个改动已 `git checkout` 还原。要真正合并成单行传输，得先改内核那条校验（以及确认硬件
+的 width 字段能不能表达 > stride 的长度），属于 KMD 改动的范畴，本轮不做。
+
+想验证 DMA vs BLT 谁才是形状敏感的那一段，可以用 `MWV207_READBACK_DEBUG=1` 看
+`blit/wait` 与 `dma/wait` 两行：整面 800×600 是 blit≈220 µs、dma≈0.8–2.8 ms；而窄条
+box（如 32×2048）慢在主因为 BLT 要从平铺面里抽竖条，与 DMA 无关。
