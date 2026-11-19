@@ -2967,3 +2967,72 @@ DMA 的 374 µs 对应 1.92 MB 即 **5.1 GB/s**，已达 PCIe Gen3 x8（7.88 GB/
 剩下的主要开销转到 CPU 读 GTT —— 1.92 MB 以 cached 13 GB/s 理论只要 150 µs，
 实测约 400 µs，说明 `bo_wait` 之后的 `memcpy` 路径还有优化空间。
 
+### 11.41 整面回读：把行尾填充压紧，让 Mesa 命中一次大 memcpy（2026-11-20）
+
+**11.41.1 根因：Mesa 的 memcpy 快路径被 stride 不匹配挡住**
+
+`ref/oh-mesa/.../src/mesa/main/readpix.c` 的 `readpixels_memcpy()`：
+
+```c
+if (dstStride == stride && dstStride == bytesPerRow) {
+   memcpy(dst, map, bytesPerRow * height);   /* 一次大拷贝 */
+} else {
+   for (j = 0; j < height; j++) {            /* 逐行小拷贝 */
+      memcpy(dst, map, bytesPerRow);
+```
+
+`dstStride` 是客户端请求的宽度（800×4 = 3200），而 staging 的 `stride` 是
+`ALIGN_NP2(800, 64) × 4 = 3328`。两者不等 ⇒ 800×600 退化成 **600 次 3200 字节**的小拷贝。
+
+**11.41.2 为什么这条路径值 830 µs**
+
+同一台机器上 1.92 MB 的一次 `memcpy` 只要 **114 µs（16.8 GB/s）**，
+而 600 次 3200 字节的小拷贝实测约 **830 µs**。差距来自每次调用的固定开销
+与 cache 行利用率的下降。
+
+**11.41.3 修复：UMD 侧预先压紧**
+
+在 `mwv207_transfer_map()` 的 DMA 回读分支返回前，若 `stride > 行字节数`，
+把行尾填充去掉、压到连续 buffer，并把 `transfer.base.stride` 改成行字节数：
+
+```c
+const unsigned row_bytes = util_format_get_stride(dma->base.format, box->width);
+if (trans->base.stride > row_bytes && box->height > 1 &&
+    (size_t)row_bytes * box->height >= (256u << 10)) {
+   uint8_t *packed = malloc((size_t)row_bytes * box->height);
+   ...逐行 memcpy...
+   free(trans->fast_buf);
+   trans->fast_buf = packed;
+   ptr = packed;
+   trans->base.stride = row_bytes;
+}
+```
+
+压紧成本 = 一次读 + 一次写 1.92 MB ≈ 230 µs，远低于省下的 830 µs。
+只对 **≥ 256 KB** 的 box 启用：64×64 这类小块压紧反而更慢（多一次 malloc 与行循环）。
+
+**11.41.4 实测**
+
+| 场景 | 压紧前 | 压紧后 |
+|---|---|---|
+| `glReadPixels` GL_RGBA 800×600 | 2427 µs | **1114 µs** |
+| `glReadPixels` GL_BGRA 800×600 | 2035 µs | **917 µs** |
+| `bigread` 800×600 整面 | 1350 µs | **1184 µs** |
+| `roprobe` 64×64 read-only | 311 µs | 290 µs（无回退） |
+
+BGRA 比 RGBA 更快，是因为窗口缓冲本身是 `b8g8r8a8_unorm`：
+BGRA 读取格式与内部格式一致，能直接命中 memcpy；RGBA 还要走
+`_mesa_format_convert` 的逐像素 swizzle。
+
+**11.41.5 验证**
+
+`cmp` 三例 `mismatch bytes=0`、`dmacheck 800 600 20` `mismatched frames=0`、
+`bigbox 800 600` / `1600 1200` `bad=0 maxdiff=1`、`tiledump` `maxdiff=0`、
+`readsize 800 600 10` 1px 109.0 µs。
+
+**11.41.6 仍未解决**
+
+`bigread` 的 1184 µs 里，BLT 105 µs + DMA 411 µs + 压紧 230 µs + 客户端 114 µs
+≈ 860 µs，剩余约 320 µs 分散在 `srcwait`（110 µs）、create、`bo_map` 与
+Mesa 的 map/unmap 开销上。再往下要动 Mesa 的 renderbuffer map 路径，收益递减。
+
