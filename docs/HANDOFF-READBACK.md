@@ -11,6 +11,8 @@
 | verify 脚本假失败 | 探针 XMapRaised + 每帧提升 + 3 次重试，连跑 3/3 PASS=4 | a80d96d |
 | 小 box CPU 定点回读 | 已实现并装机，像素级 0 差异；1px@800×600 1.58 ms→107 µs（§11.29） | 001c55a |
 | DDX overlay 零拷贝 | 正常，`plane 35 crtc=crtc_0 fb>0` | — |
+| glmark2 全屏闪烁/黑横条 | WIN0 每帧开关 + 无 vblank latch + 全屏抢了 flip；三处已修，全屏走 page flip（§11.31） | 本条 |
+| 拷贝路径 vs 厂商栈 | 差距是「有没有拷贝」；拷贝本身 15 GB/s 已到上限（§11.32） | 本条 |
 
 已证伪、**不要重复**：D5 三窥孔（§11.25）、GPU 提频、带宽饱和论（§11.18）、
 overlay 快于拷贝（§11.23）、KMD async 提交（§11.22）、CRTC_GET_SEQUENCE 轮询（§11.24）、
@@ -60,10 +62,11 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 
 ## 四、当前现场
 
-- 栈：OSS 用户态 + OSS KMD（`srcversion=9D3D71003D52962440CEAFE`）；X `:0`；lightdm active；systemd running
-- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `23034e88e9174f5c96d64c44187edd82`（与构建树一致、含 §11.29 快速路径 + §11.30 fast-clear 落盘、插桩已清）
-- DDX `mwv207oss_drv.so` md5 `925e4577e8cd1820a0a78dfafb768f9d`（最新）
-- git：代码 `001c55a` + §11.30 提交（本条），工作树干净；文档已追加 §11.29、§11.30
+- 栈：OSS 用户态 + OSS KMD（`srcversion=3B84AC66C9F7977613C3BCC`，含 §11.31 的 WIN0 vblank 落盘）；X `:0`；lightdm active；systemd running
+- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `6c17c93ae2eccdf2fc97e353355a906c`（含 §11.29 快速路径、§11.30 fast-clear、§11.32 两个文件开关）
+- DDX `mwv207oss_drv.so` md5 `8f9305e7ec743eabc961dc4043faf082`（overlay 默认关、全屏强制 flip、EBUSY 推迟完成）
+- **默认行为**：全屏 Present 走主平面 page flip；窗口态走 glamor 拷贝；零拷贝 overlay 需 `Option "OverlayEnable" "On"` 且只服务非全屏窗口
+- git：见本条提交，工作树干净；文档已追加 §11.29–§11.32
 
 ## 五、硬约束
 

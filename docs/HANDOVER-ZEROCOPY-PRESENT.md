@@ -2247,3 +2247,107 @@ if (res->ts.enable) {
   这里可以从 130–400 µs 再降一个量级。
 - 测量注意：机器上有 `browser360`/`firefox`/`glmark2` 抢 GPU 时数字会 3–4× 失真
   （本次实测就先被一个遗留 `glmark2` 带偏过），跑分前先 `ps` 确认。
+
+### 11.31 glmark2 闪烁 / 黑横条：WIN0 每帧开关 → 落在扫描中途 → 全屏本应走 flip（2026-11-19）
+
+#### 11.31.1 现象
+
+全屏 `glmark2 -b jellyfish` / `-b desktop`：画面持续闪、出现深色横带，位置逐帧不同；
+jellyfish 的铃铛里还有一块「马」状残影。X 截图（`ffmpeg -f x11grab`）看不到这些，
+因为截图读的是 screen pixmap，而异常出在扫描输出侧。
+
+#### 11.31.2 根因链（三段，均已实测）
+
+1. **WIN0 每帧被 enable→disable 一次。** `mwx_present_overlay_flip()` 对
+   `drmModeAtomicCommit(…, DRM_MODE_ATOMIC_NONBLOCK, …)` 返回的 `EBUSY` 直接
+   返回 FALSE；core `present_execute()` 于是落到 copy 分支，而 copy 分支开头调用
+   `present_unflip()` → DDX 的 `mwx_present_overlay_disable()` 把 WIN0 关掉；
+   下一帧的 present 又把它打开。kprobe（glmark2 全屏 3 s）：修复前
+   `ovlup=492 ovldis=490`，两者在 0.01 ms 内成对出现、严格 1:1。
+2. **WIN0 寄存器没有 shadow latch。** `mwv207_overlay_atomic_update()` 直接写
+   MMIO（15 条：0x0EC/0x050/0x068/0x028/0x03C/0x014/0x09C/0x0E0/0x0E4/0x00C/
+   0x054/0x064/0x084/0x010/0x02C），切换发生在任意扫描线 → 每帧一道横向切割
+   （上半旧帧、下半新帧）。
+3. **全屏窗口本来可以走主平面 page flip**（内核在 vblank 切换、完成事件有
+   fence），却被 overlay 分支接管——`mwx_present_check_overlay()` 要求窗口尺寸
+   == 屏幕，正好只会命中全屏场景。
+
+厂商 KMD 反汇编佐证：`jmgpu.ko` 的 `jmgpu_plane_set_cursor_win0`（0x3fa14）写的
+15 条寄存器与 OSS KMD 完全一致，基址 `0x990000 + (idx<<8)`；它同样没有 latch，
+说明「len 在 vblank 落盘」这条是 OSS 侧补的，不是抄错。
+
+#### 11.31.3 修复（三处，均已在树上）
+
+- **DDX `src/xddx-mwv207/present.c`**：`EBUSY` 且该 plane 仍属于同一 window 时，
+  不回落 copy，而是把完成事件推迟一个 vblank（`mwx_present_overlay_complete()`，
+  `mwx_queue_vblank(…, MS_QUEUE_RELATIVE, 0, …)`），plane 保持当前内容。
+  `drmmode_display.c` 的 EBUSY 日志改为每秒汇总一条，避免 21k 行刷屏。
+- **KMD `src/kernel-6.6/dc/mwv207_va.c`**：新增
+  `struct mwv207_win0_state` + `win0_lock/win0_pending`，`mwv207_win0_defer()`
+  只记录状态，`mwv207_va_handle_vblank()` 在 `drm_crtc_handle_vblank()` 之前
+  `mwv207_win0_flush()` 落盘；crtc enable/disable 时 flush/reset。
+- **DDX `driver.c` + `present.c`**：零拷贝改为 opt-in
+  （`Option "OverlayEnable" "On"`，默认关），且**覆盖整个 CRTC 的窗口不再用
+  overlay**（`OVERLAY_REASON(16, "window covers the whole CRTC; primary page flip
+  is used instead")`），全屏一律交给主平面 flip。
+
+#### 11.31.4 验证
+
+| 检查 | 结果 |
+|---|---|
+| kprobe，修复 DDX 后 | `ovlup=785 ovldis=1`（原来的 1:1 开关消失），FPS 162→214 |
+| kprobe，KMD 落盘后 | `apply≈95/s`（= 1 次/vblank），`flush=986`、`ovldis=1` |
+| 全屏 Present | 主平面 fb `57→53→58` 轮换 ⇒ 走 page flip，无整面拷贝 |
+| 全屏 `build` 1080p | 1095 FPS（0.913 ms），≈ 该尺寸纯渲染成本 |
+| 用户目视 | `User said: "已重启，现在不闪了"` |
+
+排除过的假设：客户端 buffer 的 alpha 非 255（用 `LD_PRELOAD` 钩 `dlsym` 抓每一帧，
+全帧 alpha 恒 255）、「马」来自素材（`jellyfish256.png` 是皮肤+手的照片纹理，被铃铛
+UV 拉伸）、壁纸/截图残影（桌面截图里没有马，壁纸是纯蓝渐变）。
+
+#### 11.31.5 仍可继续
+
+窗口态仍走 glamor 拷贝（800×600 约 0.24 ms/帧），见 §11.32。
+
+### 11.32 拷贝路径与厂商栈的差距：不是拷贝慢，而是「有没有拷贝」（2026-11-19）
+
+#### 11.32.1 分项实测（`vblank_mode=0`）
+
+| 项目 | 800×600 | 1920×1080 |
+|---|---|---|
+| glxgears 窗口态每帧 | 0.609 ms（1643 FPS） | —（render 主导） |
+| `blitprobe` FBO→FBO | 0.225 ms / 15.9 GB/s | 0.912 ms / 16.9 GB/s |
+| `blitprobe2` tiled FBO→窗口(线性) | 0.239 ms / 15.0 GB/s | 1.003 ms / 15.4 GB/s |
+| X 服务器 CPU/帧 | 0.095 ms | — |
+
+窗口尺寸扫描（glxgears）：300² 0.161 ms、600² 0.447 ms、800×600 0.609 ms、
+1200×900 1.573 ms → 边际 0.357 ms/MB ≈ 2.8 GB/s，固定约 0.03 ms。
+
+800×600 的 0.54 ms 因此拆成：**渲染 0.19 + 拷贝 0.24 + 协议/glamor 0.11**，三者
+完全串行（0.19+0.24+0.095≈0.52 ≈ 实测 0.539）。
+
+#### 11.32.2 拷贝路径不经过我们的 blit（负结果）
+
+Xorg 日志里 `mwv207 blit:` 统计行始终为 0：服务器拷贝窗口内容是 **glamor 画一个
+带纹理的四边形**（3D 管线），不调用 `mwv207_blit_image()`；`mwv207_submit()` 的第三个
+参数是 `force`（强制提交）而不是等待。于是「异步 blit」开关（`/etc/mwv207-oss/blit-async`）
+A/B 完全无差别：1646 vs 1654 FPS，1200×900 637 vs 637。
+
+#### 11.32.3 结论
+
+厂商 5982 FPS（800×600）来自「未合成窗口直接画进 screen pixmap、根本没有本轮拷贝」
+的架构，而不是它的拷贝更快。要追只能：
+(1) 窗口态零拷贝（overlay，现在只留给无法 flip 的小窗口）；
+(2) 更便宜的全屏合成策略。
+拷贝本身已到 15 GB/s，接近 GPU 上限，没有多少余量。
+
+#### 11.32.4 调试开关与踩坑
+
+- UMD 新增两个文件开关（每秒重读一次，无需重启 X）：
+  `/etc/mwv207-oss/blit-async`（blit 提交后不等 GPU，默认关）、
+  `/etc/mwv207-oss/blit-stats`（每 512 次打印 submit / flush 平均耗时）。
+- **uprobe 不可用**：11:33 重启后 `p:… /usr/lib/xorg/Xorg:0xd7720` 报
+  `Invalid probed address or symbol`（EINVAL），`modprobe trace_uprobe` 提示模块不存在，
+  `/sys/module` 里也没有 `trace_uprobe`。服务器侧观测只能靠驱动内建的
+  `_debug_printf` / 计数器。
+- 测量前提：先 `ps` 确认没有遗留 `glmark2`/浏览器抢 GPU，否则数字 3–4× 失真。
