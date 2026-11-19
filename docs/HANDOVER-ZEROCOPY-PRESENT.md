@@ -2351,3 +2351,44 @@ A/B 完全无差别：1646 vs 1654 FPS，1200×900 637 vs 637。
   `/sys/module` 里也没有 `trace_uprobe`。服务器侧观测只能靠驱动内建的
   `_debug_printf` / 计数器。
 - 测量前提：先 `ps` 确认没有遗留 `glmark2`/浏览器抢 GPU，否则数字 3–4× 失真。
+
+### 11.33 窗口态零拷贝实测：固定 ~4 ms 的缓冲释放延迟，比拷贝慢 3–25×（2026-11-19）
+
+§11.31 把 overlay 改成「只服务非全屏窗口」之后，实测窗口态到底划不划算。
+配置：`/etc/X11/xorg.conf.d/60-mwv207-overlay.conf` 写
+`Option "OverlayEnable" "On"`，日志确认 `overlay: zero-copy Present enabled`。
+
+#### 11.33.1 实测（`vblank_mode=0`）
+
+| 窗口 | overlay on | overlay off（拷贝） | 倍率 |
+|---|---|---|---|
+| glxgears 300×300 | 247.8 FPS | 6197 FPS | 0.04× |
+| glxgears 800×600 | 247.4 FPS | 1643 FPS | 0.15× |
+| glxgears 1200×900 | 247.0 FPS | 636 FPS | 0.39× |
+| glmark2 jellyfish 800×600 | 251 FPS | 736 FPS | 0.34× |
+| glmark2 build 800×600 | 254 FPS | 1868 FPS | 0.14× |
+
+FPS 与窗口面积**完全无关**（247 ± 0.5，300² 与 1200×900 一样），说明瓶颈不是
+像素搬运，而是每帧固定的同步代价 ≈ 4.0 ms。
+
+#### 11.33.2 机制
+
+- kprobe（窗口态 jellyfish 3 s，overlay on）：`ovlup=603 ovldis=1 vbl=306`
+  → 约 200 次 commit/s、100 vblank/s，**不是** vblank 限帧，`ovldis=1` 说明
+  也没有回落 copy；日志里 `commit slot busy` 只有 8 条，EBUSY 推迟不是主因。
+- overlay 成功路径的完成事件是
+  `mwx_queue_vblank(xf86_crtc, MS_QUEUE_RELATIVE, 0, NULL, seq)`
+  ——在下**一个 vblank** 才 `present_event_notify`。客户端必须等这个事件
+  才能复用该缓冲，于是每块缓冲至少被锁一整帧（10 ms）；双缓冲下每 10 ms
+  只能出 2–2.5 帧，正好是 200–250 FPS。
+- copy 路径相反：`present_execute_copy()` 拷完立即 `present_pixmap_idle()`，
+  客户端马上能重画，as long as GPU 队列跟得上。
+
+#### 11.33.3 结论
+
+- 窗口态零拷贝在延迟上亏掉的时间远多于省下的 0.24 ms 拷贝：小窗口慢 25×，
+  大窗口仍慢 2.6×。
+- 全屏已由主平面 page flip 承担（内核 vblank 切换、无拷贝，§11.31），所以
+  overlay 在当前栈上**没有能赢的位置**，保持默认关闭。
+- 如果将来还要用 overlay，唯一有意义的改造是让完成事件在「下一块缓冲确实
+  上屏」时才释放（多缓冲 + 精确 fence），收益上限也只是 copy 路径的水平。
