@@ -828,7 +828,17 @@ mwv207_transfer_map(struct pipe_context *pctx,
             trans->staging_res = pdma;
          }
 
+         static int rb_debug = -1;
+         if (rb_debug < 0)
+            rb_debug = debug_get_bool_option("MWV207_READBACK_DEBUG", false);
+         int64_t dd_t0 = 0, dd_t1 = 0;
+         if (rb_debug) dd_t0 = os_time_get_nano();
          mwv207_wait_resource(pctx, pdma);
+         if (rb_debug) {
+            dd_t1 = os_time_get_nano();
+            _debug_printf("mwv207 readback dma: box=%ux%u bytes=%u wait=%.1fus\n",
+                          box->width, box->height, box_bytes, (dd_t1 - dd_t0) / 1000.0);
+         }
 
          ptr = ctx->ws->bo_map(ctx->ws, dma->bo);
          ptr = ((uint8_t *)ptr) + dma->offset +
