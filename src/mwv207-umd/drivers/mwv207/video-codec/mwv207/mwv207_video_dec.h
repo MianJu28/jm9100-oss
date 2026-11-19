@@ -142,6 +142,7 @@ struct mwv207_video_dec {
    struct mwv207_picture_h265 ref_frames_h265[16];
 
    void *vp9_state;
+   void *jpeg_state;
 
    H264POCContext poc;
 

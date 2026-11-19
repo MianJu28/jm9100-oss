@@ -41,6 +41,7 @@
 #include "mwv207_video_buffer.h"
 #include "mwv207_video_cs.h"
 #include "mwv207_video_state.h"
+#include "mwv207/mwv207_dec_jpeg.h"
 
 #define MWV207_NUM_BUFFERS 4
 
@@ -66,6 +67,7 @@ struct mwv207_video_decoder {
       struct mwv207_h264_picture_desc h264;
       struct mwv207_h265_picture_desc h265;
       struct mwv207_vp9_picture_desc vp9;
+      struct mwv207_jpeg_desc jpeg;
    } picture_desc;
 
    struct mwv207_video_buffer *bs_buffers[MWV207_NUM_BUFFERS];

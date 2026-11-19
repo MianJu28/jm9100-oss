@@ -91,7 +91,14 @@ static int pipe_dec_polling(void *priv)
 		try_to_freeze();
 
 		stat = pipe_dec_read(pipe, 0x4);
-		if ((stat & 0x1100) != 0x1100)
+		/*
+		 * 完成判据用厂商语义: J9_SHANTIHS (bit8) 是解码完成标志,
+		 * 与厂商 jmgpu_remote.c 中断处理里的判定完全一致。
+		 * 旧代码要求 (stat & 0x1100) == 0x1100, 即 bit8 + bit12;
+		 * H.264/HEVC/VP9 会置 bit12, 但 JPEG 通路只置 bit8,
+		 * 因此 JPEG 永远不会被认作完成 -> fence 永不 signal -> 2s TDR。
+		 */
+		if (!(stat & 0x100))
 			continue;
 
 		/*
@@ -143,6 +150,12 @@ static void mwv207_pipe_dec_reset(struct mwv207_pipe *mpipe)
 		pipe_dec_write(pipe, 0x4, 0x20 | 0x30);
 
 	pipe_dec_write(pipe, 0x4, 0);
+	/*
+	 * 0x008 位域: CLK_GATE_E = bit10, TILED_MODE_LSB = bit7,
+	 * DEC_TAB_SWAP = bit12..15, STRM_SWAP = bit28..31。
+	 * reset 用厂商 j9_fueler 复位序列的同一个值 0x454
+	 * （CLK_GATE_E=1, TAB_SWAP=0）；每帧的 TAB_SWAP 由 UMD 写 3。
+	 */
 	pipe_dec_write(pipe, 0x8, 0x454);
 
 	for (i = 12; i < pipe->base.iosize; i += 0x4)
@@ -179,7 +192,21 @@ static struct dma_fence *mwv207_pipe_dec_submit(struct mwv207_pipe *mpipe,
 					&& reg <= pipe->base.iosize - 4;
 					i += 4, reg += 4) {
 				if (reg == 4) {
+					/*
+					 * FIX(jm9100-oss): 厂商 KMD 的 DecFlushRegs
+					 * 在写 DEC_E(0x004) 之前读一次 iatubar 的
+					 * JMD_REG_TEST(0x9B0160)，那是 PCIe
+					 * posted-write 的刷新屏障 —— 读另一个 BAR
+					 * 才会把挂在总线上的写事务真正推下去。
+					 * 只读本窗口的 0x4（mmio bar）不等价：
+					 * 同一个 BAR 的读不保证冲刷前序写。
+					 * 缺这个屏障时 CLK_GATE(0x008) 可能还在
+					 * 总线上，芯片在时钟未开时就收到 DEC_E，
+					 * JPEG 首帧报 STRM_CORRUPTED。
+					 */
 					pipe_dec_read(pipe, 0x4);
+					if (pipe->base.jdev->iatu)
+						readl(pipe->base.jdev->iatu + 0x160);
 					hw_run = (*(u32 *)(mjob->cmds + i)) & 0x1;
 
 					mb();

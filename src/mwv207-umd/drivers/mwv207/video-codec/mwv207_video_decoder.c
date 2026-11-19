@@ -40,6 +40,7 @@
 #include "mwv207_screen.h"
 #include "mwv207_surface.h"
 #include "mwv207/mwv207_dec_vp9.h"
+#include "mwv207/mwv207_dec_jpeg.h"
 #include <stdint.h>
 #include <time.h>
 
@@ -740,6 +741,7 @@ mwv207_video_decoder_end_frame(struct pipe_video_codec *decoder,
       break;
 
    case PIPE_VIDEO_FORMAT_JPEG:
+      mwv207_dec_jpeg_get_msg(dec, (struct pipe_mjpeg_picture_desc *)picture);
       break;
 
    default:

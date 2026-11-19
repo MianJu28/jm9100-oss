@@ -71,6 +71,11 @@ mwv207_profile_supported(struct pipe_screen *screen,
    case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
    case PIPE_VIDEO_PROFILE_VP9_PROFILE0:
       return entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE;
+   case PIPE_VIDEO_PROFILE_JPEG_BASELINE:
+      /* JPEG baseline 走 DEC_MODE=3 + JPEG_MODE=2 的独立通路。硬件特性表
+       * 声明 jpeg_support=1（progressive=0），寄存器窗口已与厂商逐字对齐，
+       * 缺的是 common config 里的 CLK_GATE_E（见 mwv207_dec_jpeg.c）。 */
+      return entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM;
    case PIPE_VIDEO_PROFILE_VP9_PROFILE2:
       /* A5：Profile 2（10bit 4:2:0）2026-11-10 实测通过（64x64 ~ 1080p 多帧、
        * 含 inter 帧，与软件解码逐位一致、零 TDR），默认声明。仍拒绝
@@ -166,6 +171,8 @@ mwv207_is_video_format_supported(struct pipe_screen *pscreen,
       case PIPE_VIDEO_PROFILE_HEVC_MAIN:
       case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
       case PIPE_VIDEO_PROFILE_VP9_PROFILE0:
+      case PIPE_VIDEO_PROFILE_JPEG_BASELINE:
+         /* JPEG baseline 输出 NV12（硬件 JPEG_MODE=2 直接产 4:2:0）。 */
          break;
       case PIPE_VIDEO_PROFILE_VP9_PROFILE2:
          /* A5：P010 面 + Profile 2。MWV207_VP9_10BIT_DISABLE 可整体关掉。 */

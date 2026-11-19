@@ -28,6 +28,7 @@
 #include "mwv207_dec_h264.h"
 #include "mwv207_dec_hevc.h"
 #include "mwv207_dec_vp9.h"
+#include "mwv207_dec_jpeg.h"
 #include "mwv207_video_decoder.h"
 #include "util/u_memory.h"
 #include <stdlib.h>
@@ -214,6 +215,8 @@ mwv207_9200_video_dec_picture(struct mwv207_video_decoder *decoder,
       mwv207_dec_hevc_set_regs(decoder, target);
    } else if (decoder->video_format == MWV207_VIDEO_FORMAT_VP9) {
       mwv207_dec_vp9_set_regs(decoder, target);
+   } else if (decoder->video_format == MWV207_VIDEO_FORMAT_JPEG) {
+      mwv207_dec_jpeg_set_regs(decoder, target);
    }
    reg_buf->bos_sort(reg_buf);
 }
