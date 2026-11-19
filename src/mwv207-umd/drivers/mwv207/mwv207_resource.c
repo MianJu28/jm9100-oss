@@ -864,7 +864,33 @@ mwv207_transfer_map(struct pipe_context *pctx,
                dma->level_infos[level].offset +
                util_format_get_stride(dma->base.format, box->x) +
                util_format_get_nblocksy(pres->format, box->y) * trans->base.stride +
-               box->z * trans->base.layer_stride;;
+               box->z * trans->base.layer_stride;
+
+         /* Mesa 的 readpixels_memcpy() 只在 dstStride == staging stride 时
+          * 走一次大 memcpy，否则退化成逐行拷贝（800x600 是 600 次小 memcpy）。
+          * 这里预先压紧到 box 宽度对应的连续布局，让上层能命中快路径。
+          * 一次读+写 1.92 MB 约 230 us，比 600 次逐行拷贝便宜。 */
+         {
+            const unsigned row_bytes = util_format_get_stride(dma->base.format, box->width);
+            if (trans->base.stride > row_bytes && box->height > 1 &&
+                (size_t)row_bytes * box->height >= (256u << 10)) {
+               uint8_t *packed = malloc((size_t)row_bytes * box->height);
+               if (packed) {
+                  const uint8_t *srow = ptr;
+                  uint8_t *drow = packed;
+                  for (unsigned y = 0; y < box->height; y++) {
+                     memcpy(drow, srow, row_bytes);
+                     srow += trans->base.stride;
+                     drow += row_bytes;
+                  }
+                  free(trans->fast_buf);
+                  trans->fast_buf = packed;
+                  ptr = packed;
+                  trans->base.stride = row_bytes;
+                  trans->base.layer_stride = (unsigned)row_bytes * box->height;
+               }
+            }
+         }
       }
    }
 
