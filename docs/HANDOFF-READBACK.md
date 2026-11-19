@@ -1,0 +1,67 @@
+# 交接：回读路径优化（tiled → linear）
+
+生成时间：2026-11-19 08:06（会话上下文耗尽前的交接单）
+
+## 一、已经完成、不需要重做的
+
+| 事项 | 结论 | 提交 |
+|---|---|---|
+| 离屏 1.48× 差距 | **不存在**，是 glmark2 跨栈口径幻觉（§11.27） | 14c3027 |
+| 回读慢根因 | 硬件做**整面转换**，矩形 box 无效；速率 0.39 Gpx/s，厂商 1.8 Gpx/s（§11.28） | 6f3141c |
+| verify 脚本假失败 | 探针 XMapRaised + 每帧提升 + 3 次重试，连跑 3/3 PASS=4 | a80d96d |
+| DDX overlay 零拷贝 | 正常，`plane 35 crtc=crtc_0 fb>0` | — |
+
+已证伪、**不要重复**：D5 三窥孔（§11.25）、GPU 提频、带宽饱和论（§11.18）、
+overlay 快于拷贝（§11.23）、KMD async 提交（§11.22）、CRTC_GET_SEQUENCE 轮询（§11.24）、
+指令级 shader 对比（§11.27，我们的 FS 只有 1 条 NOP，VS 14 条已近最优）。
+
+## 二、要做的（按顺序）
+
+### ① 小 box 走 CPU 定点读取（收益确定，优先）
+
+- 落点：`src/mwv207-umd/drivers/mwv207/mwv207_resource.c` 的 `mwv207_transfer_map()` READ 分支
+- 逻辑：box 面积 < 阈值（建议 64×64）且源 `mode == MWV207_SUPERTILED` 时，
+  自己按 tile 布局算出命中 tile，`memcpy` 出对应像素，跳过 GPU blit
+- tile 布局依据：`mwv207_blit.c:495-560` 里 `0x5028 = 4`、`0x5027 = 0x40`（4×4 tile，块行 0x40）
+- 必须加回退开关 `MWV207_READBACK_FAST=0`（风格参照 `MWV207_STAGING_REUSE`）
+- 验收：`tests/perf-probes/readsize` 800×600 单像素 1.58 ms → ~10 µs；像素级比对用
+  `tests/shader-peephole/peep.c`（EGL surfaceless，`peep <out.rgba> [ref.rgba]`，比对 `maxdiff`）
+
+### ③ 反汇编找矩形 untile（收益更大，工作量大）
+
+- `objdump -d /usr/lib/aarch64-linux-gnu/libdrm_jmgpu.so.1.0.0`，看 `jmo_SURF_FillFromTile`(0x42020)、
+  `jmo_HARDWARE_FillFromTileStatus`(0x9f7c0)、`ClearTileStatusWindowAligned`(0xcb774)
+  往哪些寄存器写窗口参数；若有窗口语义，可复用到我们的 blit 上
+
+## 三、环境与命令（都已验证）
+
+```bash
+# UMD 迭代（增量约 5 秒，不用重启 X、不用切栈）
+cd ~/jm9100-oss && ./tools/build-umd.sh
+sudo install -m 0755 ref/oh-mesa/User_source_code/mesa-24.1.2/build-full/src/gallium/targets/dri/libmwv207_dri.so \
+     /usr/local/lib/mwv207-oss/libmwv207_dri.so
+
+# 回读基准（GLX，需 DISPLAY）
+export DISPLAY=:0
+~/bench/readsize 800 600 10        # 单像素回读面积扫描
+~/bench/xzbench 800 600 500        # 填充速率
+
+# overlay 结构验证
+echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-present.sh
+
+# DDX 重编（需先建 xserver 树，重启后 /tmp 已清空）
+./tools/build-xglamor.sh --build && ./tools/build-xddx.sh --build
+```
+
+## 四、当前现场
+
+- 栈：OSS 用户态 + OSS KMD（`srcversion=9D3D71003D52962440CEAFE`）；X `:0`；lightdm active；systemd running
+- `/usr/local/lib/mwv207-oss/libmwv207_dri.so` md5 `4887f266832b5b2608b5d5a1641e5ed9`（与构建树一致、插桩已清）
+- DDX `mwv207oss_drv.so` md5 `925e4577e8cd1820a0a78dfafb768f9d`（最新）
+- git：HEAD `a80d96d`，工作树干净；文档 2082 行
+
+## 五、硬约束
+
+- 切 KMD / 显示栈：**只给手动命令，不要自动重启或自动切换**
+- 不要对生产 Xorg 用 `gdb -p` attach（会杀死它）；计数用 `strace -f -e trace=ioctl` 不用 `-T` 推断次数
+- 测性能时不要挂 strace（1900 → 182 FPS）
