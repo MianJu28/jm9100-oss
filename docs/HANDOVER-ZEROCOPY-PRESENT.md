@@ -2619,3 +2619,68 @@ u64 len = cursor->line_pos + cursor->width - cursor->cur_pos;
 顺带确认的代价结构（1.92 MB）：BLT tiled→linear 216 µs + DMA linear→GTT ~700 µs
 （其中约 100 µs 是完成 worker 的睡眠轮询量子，`usleep_range(50, 200)`）+ CPU 读 150–300 µs。
 \n
+### 11.36 与厂商栈的同日同机对照：1 px 已追平，整面回读 1.2–1.7×、同步类 1.8–2×、glmark2 4×（2026-11-19）
+
+#### 11.36.1 口径
+
+同一台机器、同一天、同一个 `:0`，两边都用 `tests/perf-probes/suite.sh` 连跑两遍取 min：
+
+- OSS 栈：KMD `mwv207` `srcversion=0424A72F6E0A1D5FB5CAE52`（含 §11.35 的跨行 DMA）+ UMD `mwv207_dri.so` md5 `bdd1217bf80b9cd7873ed778a9599d64`（HEAD 构建，`RUNPATH=$ORIGIN`）；zero-copy overlay 关闭（缺省），窗口态 Present 走 glamour 拷贝，全屏走主平面 flip。
+- 厂商栈：KMD `jmgpu 1.8.0`（`srcversion=86E4A94E0A8D47041970A6A`）+ 厂商 GL `Jingjia JM9100 | 4.0 V1.8.0`（`__GLX_VENDOR_LIBRARY_NAME=mwv207` + deb 解包目录进 `LD_LIBRARY_PATH`；不设这两个变量会静默回落 llvmpipe）。
+- 原始日志：`tests/perf-probes/results/oss-stack-20261119.txt` 与 `tests/perf-probes/results/vendor-stack-20261119.txt`。
+
+消歧（必须分开看）：`readsize` 的「1 px」是**每轮先 draw 再读**；`bigread` 的「1 px」是**读前不 draw**。两者数量级差异来自是否要等刚提交的渲染，不是回读本身。
+
+#### 11.36.2 汇总（两次取 min；时间单位 µs，标 * 的为 ms/score）
+
+| 指标 | OSS | 厂商 | OSS/厂商 |
+|---|---:|---:|---:|
+| xzbench texture 800×600 fill | 85.5 | 350.6 | 0.24× |
+| xzbench texture 800×600 clear+fin | 25.0 | 216.8 | 0.12× |
+| xzbench texture 800×600 1px 回读 | 263.1 | 262.0 | 1.00× |
+| xzbench texture 1920×1080 fill | 347.8 | 361.3 | 0.96× |
+| xzbench texture 1920×1080 clear+fin | 22.6 | 750.9 | 0.03× |
+| xzbench texture 1920×1080 1px 回读 | 903.2 | 816.6 | 1.11× |
+| xzbench pbuffer 800×600 fill | 317.3 | 1312.7 | 0.24× |
+| xzbench pbuffer 1920×1080 fill | 1466.0 | 280.9 | **5.22×** |
+| fillbench 800×600 quad fill | 0.0823* (5.83 Gpx/s) | 0.0845* (5.68) | 0.97× |
+| fillbench 800×600 clear | 0.0023* | 0.0931* | 0.02× |
+| fillbench 800×600 tiny draw | 1.357 | 2.086 | 0.65× |
+| fillbench 1920×1080 quad fill | 0.3343* (6.20 Gpx/s) | 0.3530* (5.87) | 0.95× |
+| fillbench 1920×1080 clear | 0.0062* | 0.3735* | 0.02× |
+| fillbench 1920×1080 tiny draw | 1.372 | 2.130 | 0.64× |
+| framebench A / B / C / D | 24.63 / 25.94 / 28.92 / 8.09 | 32.22 / 35.74 / 37.90 / 11.92 | 0.68–0.76× |
+| sync1 1080 finish / flush / readpixels | 1969 / 1868 / 1967 | 1065 / 1047 / 975 | **1.8–2.0×** |
+| readsize 800×600 draw+1px | 108.1 | 132.5 | 0.82× |
+| readsize 1920×1080 draw+1px | 382.4 | 429.1 | 0.89× |
+| bigread 800×600 1px | 3.73 | 54.2 | 0.07× |
+| bigread 800×600 full | 1455.8 (0.33 Gpx/s) | 1180.5 (0.41) | **1.23×** |
+| bigread 1920×1080 1px | 3.17 | 54.6 | 0.06× |
+| bigread 1920×1080 full | 3973.5 (0.52 Gpx/s) | 2373.5 (0.87) | **1.67×** |
+| readbench 800×600 A / B / C / D | 111 / 257 / 434 / 1838 | 158 / 234 / 265 / 1557 | 0.70 / 1.10 / 1.64 / 1.18× |
+| readbench 1920×1080 A / B / C / D | 385 / 936 / 1152 / 4549 | 433 / 867 / 870 / 4002 | 0.89 / 1.08 / 1.32 / 1.14× |
+| glxgears 800×600 / 1080p | ~100 FPS | ~100 FPS | vsync 限 |
+| glmark2 windowed 800×600 | **Score 1267** | **Score 5246** | 0.24× |
+| glmark2 fullscreen 1080p | **Score 582** | **Score 2622** | 0.22× |
+
+#### 11.36.3 读数
+
+1. **小 box 回读彻底追平**：`xzbench` 的 1 px 回读 263.1 vs 262.0 µs（800×600）、903.2 vs 816.6 µs（1080p，1.11×）。这是 §11.29/§11.30/§11.34 三处改动叠加后的结果，厂商在这条路径上已无优势。
+2. **不 draw 的 1 px 我们快 15–17×**（3.7 vs 54.2 µs）：厂商每次读都要把整面 resolve 一次，我们用 CPU 定点读只碰那一块。
+3. **整面回读仍落后 1.2–1.7×**：800×600 1456 vs 1180 µs、1080p 3974 vs 2374 µs。差距来自 §11.35 的分解——BLT tiled→linear 216 µs（8.9 GB/s）+ 软件 LLI DMA ~700–900 µs（~2.7 GB/s）+ CPU 读 150–300 µs；厂商走专用 resolve 单元一次完成（0.41–0.87 Gpx/s）。继续压缩只能靠「让引擎直接写 CPU 可见内存」或复刻 resolve，二者都已评估为高成本。
+4. **同步类落后 1.8–2×**（sync1 finish 1969 vs 1065 µs）：`glFinish`/`glFlush`/`glReadPixels` 都要等 3D 管线排空。这一项与回读无关，说明我们的提交/完成路径（submit + fence + GTT 写回）还有固定开销。
+5. **glmark2 落后 4× 是架构问题不是实现问题**（1267 vs 5246、582 vs 2622）。厂商 5246 FPS 的 800×600 场景是「9000 FPS 级」的 offscreen 绘制 + 直接扫出，几乎没有呈现代价；我们开 overlay 关时每帧要走 glamor 拷贝（0.24 ms）+ 协议，关 overlay 后拷贝路径就是下限。§11.32/§11.33 已证明窗口态零拷贝更慢（固定 4 ms 释放延迟），所以这条差距只能靠「全屏走 flip」来避开，glmark2 的非全屏场景无法追平。
+6. **两处厂商反而更慢**：xzbench 1080p clear+fin（750.9 µs vs 我们 22.6）、fillbench clear（0.09–0.37 ms vs 0.002–0.006 ms）。厂商的 clear 走的是「带 TS 落盘」的重路径，我们是硬件快清 + 延迟落盘。
+7. **pbuffer 1080p 我们慢 5.2×**（1466 vs 281 µs）：这是 pbuffer 拷贝路径（tiled→linear + 每帧重建），下一步如果要碰 FBO 读回之外的场景，先看这条。
+
+#### 11.36.4 部署坑：客户端真正加载的是 `mwv207_dri.so`
+
+DRI loader 打开的是 `/usr/lib/aarch64-linux-gnu/dri/mwv207_dri.so` → 指向 `/usr/local/lib/mwv207-oss/mwv207_dri.so`；构建树产物叫 `libmwv207_dri.so`，两者**不是同一路径**。只 `install ... libmwv207_dri.so` 时客户端仍在跑旧驱动（本次回滚快照恢复的 `mwv207_dri.so` 比构建树旧，第一轮读数全是 §11.34 之前的水平，差点被当成回归）。
+
+正确装法：构建后 `patchelf --set-rpath '$ORIGIN'` 再覆盖 `mwv207_dri.so`（安装侧的 `mwv207_dri.so` 是 `$ORIGIN` 实体副本，构建树产物带的是构建路径的 RUNPATH）。装完用 `/proc/<pid>/maps` 确认客户端映射的是 `/usr/local/lib/mwv207-oss/mwv207_dri.so`。
+
+#### 11.36.5 仍开放
+
+- 整面回读：DMA 引擎 ~2.7 GB/s 是当前上限（§11.35.6 已排除 GTT 碎片假设），除非改成「引擎直接写 TT/CPU 可见内存」或复刻 resolve。
+- 同步类 1.8–2×：值得单独查一次 `mwv207_submit()` 到 fence 完成的固定开销（含 `usleep_range(50,200)` 轮询量子）。
+- pbuffer 1080p 慢 5.2×：拷路径，未拆解。

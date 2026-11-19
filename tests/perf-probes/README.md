@@ -71,3 +71,4 @@ PASSES=2 ./suite.sh                     # 连跑多遍，便于取 min
 | 文件 | 内容 |
 |---|---|
 | `results/vendor-stack-20261119.txt` | 厂商栈基线（jmgpu 1.8.0 + GL 4.0 V1.8.0），含两遍原始日志与 min 汇总 |
+| `results/oss-stack-20261119.txt` | OSS 栈同日同机基线（mwv207 KMD 0424A72F + HEAD UMD），含两遍原始日志与 min 汇总、与厂商的对照表 |
