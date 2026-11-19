@@ -2684,3 +2684,63 @@ DRI loader 打开的是 `/usr/lib/aarch64-linux-gnu/dri/mwv207_dri.so` → 指�
 - 整面回读：DMA 引擎 ~2.7 GB/s 是当前上限（§11.35.6 已排除 GTT 碎片假设），除非改成「引擎直接写 TT/CPU 可见内存」或复刻 resolve。
 - 同步类 1.8–2×：值得单独查一次 `mwv207_submit()` 到 fence 完成的固定开销（含 `usleep_range(50,200)` 轮询量子）。
 - pbuffer 1080p 慢 5.2×：拷路径，未拆解。
+
+### 11.37 线性渲染目标比超平铺慢 4 倍 —— pbuffer 5.2× 的真实来源（2026-11-19）
+
+§11.36 的对照表里有一行很刺眼：`pbuffer 1920x1080 fill` 我方 **1466 µs**（1.41 Gpx/s），厂商 **281 µs**（5.2×），而同一尺寸的 FBO 纹理我们只有 **348 µs**（6.0 Gpx/s）。同一个着色器、同样像素数，只换渲染目标就差 4 倍，说明问题不在"pbuffer 这种目标"，而在**缓冲区布局**。
+
+#### 11.37.1 新探针把变量收敛到布局
+
+`tests/perf-probes/winfill.c`（`~/bench/winfill`）只做一件事：满屏 quad 填充，目标是一个**窗口后备缓冲**（经 DRI3 导出的扫描出缓冲），200 次绘制后一次 `glFinish`。
+
+| 目标 | 尺寸 | 耗时 | 填充率 |
+|---|---|---|---|
+| 窗口后备缓冲 | 800×600（480k px，低于阈值 → 超平铺） | 86 µs | **5.57 Gpx/s** |
+| 窗口后备缓冲 | 1920×1080（2.07M px，≥ 阈值 → 强制线性） | 1465 µs | **1.42 Gpx/s** |
+| 同上 + `MWV207_SCANOUT_LINEAR_MIN=0 MWV207_SCANOUT_TILE=1` | 1920×1080（平铺 + 线性影子） | 355 µs | **5.84 Gpx/s** |
+
+同一个目标类型、同一个探针，唯一变量是 `mwv207_can_tile()` 的 C2 规则（`MWV207_SCANOUT_LINEAR_MIN`，默认 `1280*720`=921600 px）是否把这个缓冲强制成线性。结论：**线性写入 ≈1.4 Gpx/s，超平铺写入 ≈5.9 Gpx/s，差 4.1×**，与 pbuffer / FBO / 窗口都无关。
+
+`MWV207_RES_DEBUG=1`（本轮新增的诊断开关，11.37.6）打印出的资源决策与之一致：
+
+```
+mwv207 res: 800x600 fmt=b8g8r8a8_unorm bind=0xa usage=0x0 handle=1 mod=0x0 mode=linear   <- pbuffer(X pixmap 导入, LINEAR modifier)
+mwv207 res: 800x600 fmt=r8g8b8a8_unorm bind=0xa usage=0x0 handle=0 mod=0x0 mode=tiled    <- 客户端纹理
+mwv207 res: 1920x1080 fmt=b8g8r8a8_unorm bind=0xa usage=0x0 handle=1 mod=0x0 mode=linear <- 大 pbuffer
+mwv207 res: 1920x1080 fmt=r8g8b8a8_unorm bind=0xa usage=0x0 handle=0 mod=0x0 mode=tiled  <- 大纹理
+```
+
+GLX pbuffer 永远是 X 侧 pixmap（`handle=1`、`modifier=LINEAR` 导入），所以**无论尺寸都是线性**——这解释了为什么我们的 pbuffer 800×600 也是 317 µs（1.51 Gpx/s），而同等尺寸的窗口（平铺）只要 86 µs。
+
+#### 11.37.2 那为什么不把这条规则撤掉
+
+直接 A/B（1900×1000 窗口，`glmark2 -b build`）：
+
+| 配置 | 渲染布局 | FPS |
+|---|---|---|
+| 默认（≥921600 px 强制线性） | 线性 | **524** |
+| `MWV207_SCANOUT_LINEAR_MIN=0 MWV207_SCANOUT_TILE=1` | 平铺 + 每帧影子拷贝 | **463** |
+
+渲染快了 4×，但每次 Present 前要把整张平铺面拷进线性影子（1920×1080×4 B ≈ 8.3 MB @ ~9 GB/s ≈ 0.9 ms），把收益全部吃掉还倒亏。`glxgears` 两边都被 vsync 钉在 100 FPS，看不出差别。
+
+所以 C2 规则保留：大窗口的瓶颈不是平铺，而是"平铺就必须付一次整帧影子拷贝"。
+
+#### 11.37.3 对标口径要打折
+
+厂商那行 `pbuffer 1080p 281 µs` 与它自己的 `pbuffer 800×600 1312 µs` 互相矛盾（小尺寸慢 26×、大尺寸快 4×），单看这一行不足以作为目标。我方 pbuffer 慢的机制已经查清（X pixmap 只能线性），而**真正影响真实应用的窗口态差距**在 Present 通路本身：拷贝路径 = 渲染 0.19 + glamor 拷贝 0.24 + 协议 0.11 = 0.539 ms @800×600（§11.32），厂商窗口态是 WIN0 零拷贝（§11.33 证实我们自己的 overlay 因"完成事件绑到下一个 vblank"而固定在 ~4 ms）。
+
+结论：pbuffer 5.2× 归因为"线性 vs 超平铺的每像素代价"，属驱动布局特性，不作为优化目标；窗口态要追平只能回到零拷贝 + 合理的缓冲释放策略（有撕裂风险），这一步需要单独决策。
+
+#### 11.37.4 教训：不要原地覆盖运行中的 `.so`
+
+18:45 我用 `sudo cp` 覆盖 `/usr/local/lib/mwv207-oss/mwv207_dri.so` 装新构建，**Xorg 立刻段错误**（`Xorg.0.log` 末尾只有 `(EE) Backtrace:`，log 在 18:45 定住），lightdm 把新 server 拉到了 `:1`。原因是 Xorg/glamor 已经 mmap 了这个文件，`cp` 截断+重写同一 inode 会让映射页中途失效。正确做法：**写临时名再 `mv` 原子替换**（`install -m 0755 x.tmp x` 也会截断，必须 `cp` 到 `x.new` 后 `mv`）。
+
+#### 11.37.5 仍然打开的问题
+
+- 窗口态零拷贝的缓冲释放策略（立即完成 + 多缓冲，换回 2–4× 性能但带撕裂风险）。
+- 同步类 1.8–2×（`mwv207_submit()` → fence → 完成 worker，含 `usleep_range(50,200)` 轮询量子）。
+
+#### 11.37.6 本轮新增的诊断开关
+
+- `MWV207_RES_DEBUG=1`：`mwv207_set_miptree()` 里每个资源创建打印 `w/h/fmt/bind/usage/handle/modifier/mode`，用来判断某个缓冲是线性还是超平铺（客户端 stderr）。
+- `tests/perf-probes/winfill.c`：窗口后备缓冲的纯填充率探针，可与 `fillbench`（FBO 纹理）并排看布局差异。

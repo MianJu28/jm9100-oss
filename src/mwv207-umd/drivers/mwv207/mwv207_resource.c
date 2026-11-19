@@ -203,6 +203,16 @@ mwv207_set_miptree(struct mwv207_screen *screen,
          res->mode = MWV207_LINEAR;
    }
 
+   /* 临时诊断: MWV207_RES_DEBUG=1 打印每个资源的最终 tiling 决策。
+    * 用途: 区分 pbuffer / 窗口后备 / FBO 纹理各自是线性还是平铺 (填充率差 4x)。*/
+   if (debug_get_bool_option("MWV207_RES_DEBUG", false))
+      _debug_printf("mwv207 res: %ux%u fmt=%s bind=0x%x usage=0x%x handle=%d mod=0x%llx mode=%s\n",
+                    res->base.width0, res->base.height0,
+                    util_format_short_name(res->base.format),
+                    res->base.bind, res->base.usage, whandle ? 1 : 0,
+                    (unsigned long long)(whandle ? whandle->modifier : 0),
+                    res->mode == MWV207_SUPERTILED ? "tiled" : "linear");
+
    if (util_format_is_compressed(res->base.format)) {
       align_w = (util_format_is_etc(res->base.format) || util_format_is_s3tc(res->base.format)) ? 16 : 1;
       align_h = align_size = 1;
