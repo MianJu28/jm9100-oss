@@ -485,10 +485,10 @@ mwv207_wait_resource(struct pipe_context *pctx,
  * 即 64->32->16->8->4 的递归 2x2 四叉树; 64x64 块按行优先铺满整面, 每块行
  * 跨 stride*64 字节。只对 blocksize==4 的格式成立, 其它格式继续走 GPU。
  *
- * 正确性前提: tile-status 未处于 fast-clear 挂起状态 (ts.enable)。fast-clear
- * 只记账不写像素, 此时像素内存里是旧内容, 必须让 GPU blit 去解析; 正常
- * 渲染/clear 之后 ts.enable 为 false 且像素内存就是真实数据 (clear 也在
- * disable_tile 时落盘), 已用 tsprobe 逐场景验证。
+ * 正确性前提: 读之前像素内存里必须是真实数据。fast-clear 只把 clear 值记在
+ * TS 里, 此时像素内存是旧内容, 所以 ts.enable 时先调 mwv207_disable_tile()
+ * 让硬件把 clear 值落盘 (代价是整面 self-copy, 但远小于 GPU 整面 untile),
+ * 再按普通平铺数据读。正常渲染之后 ts.enable 为 false, 直接读。
  */
 #define MWV207_READBACK_FAST_MAX_PIXELS (64u * 64u)
 
@@ -549,9 +549,14 @@ mwv207_transfer_map_fast(struct pipe_context *pctx, struct mwv207_resource *res,
    if (res->mode != MWV207_SUPERTILED || res->linear || res->need_decompress ||
        res->sync_needed)
       return false;
-   /* fast-clear 挂起时像素内存是旧内容, 交给 GPU blit */
-   if (res->ts.enable)
-      return false;
+   /* fast-clear 只把 clear 值记在 TS 里, 像素内存是旧内容。这里先让硬件把
+    * clear 值落盘 (整面 self-copy, 800x600 实测 130-400 us), 再按普通平铺
+    * 数据读; 否则只能退回 GPU 的整面 tiled->linear 转换 (1.5 ms 级)。
+    * 与 mwv207_flush_resource() 对 ts.enable 的处理一致。 */
+   if (res->ts.enable) {
+      mwv207_disable_tile(mwv207_context(pctx), res);
+      mwv207_wait_resource(pctx, &res->base);
+   }
    if (res->base.target != PIPE_TEXTURE_2D ||
        res->base.array_size != 1 || res->base.depth0 != 1 ||
        res->sample_info.is_msaa || res->res_128_bit)
