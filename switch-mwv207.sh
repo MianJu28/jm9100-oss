@@ -141,6 +141,13 @@ XORG_CORE_BIN="/usr/lib/xorg/Xorg"
 XORG_CORE_BACKUP="$XORG_CORE_BIN.mwv207-bak"
 DDX_CONF="/usr/share/X11/xorg.conf.d/10-mwv207-oss.conf"
 
+# glamor 的 blit 快路径 —— 由 tools/build-xglamor.sh 从 patches/xserver/0001 构建,
+# 装在 /usr/lib/xorg/modules/libglamoregl.so。它不属于 ostree 管理的包, 系统升级/
+# 部署切换会把文件换回发行版原版, 而性能会静默退化 2.1x (§11.38 实测: blit 310us
+# vs shader 657us @800x600)。所以换栈时也要一起装/一起回滚。
+GLAMOR_MODULE="/usr/lib/xorg/modules/libglamoregl.so"
+GLAMOR_BACKUP="$GLAMOR_MODULE.mwv207-orig"
+
 # sudo 下 $HOME 是 /root, 构建树通常在发起用户的 home (admin/xsrc)
 invoking_home() {
     local u="${SUDO_USER:-$(id -un)}" h=""
@@ -151,6 +158,7 @@ invoking_home() {
 xddx_src() { echo "${XORG_SRC:-$(invoking_home)/xsrc}"; }
 xddx_mod() { echo "$(xddx_src)/build-glx/hw/xfree86/drivers/mwv207oss/mwv207oss_drv.so"; }
 xddx_core() { echo "$(xddx_src)/build-glx/hw/xfree86/Xorg"; }
+glamor_mod() { echo "$(xddx_src)/build/hw/xfree86/glamor_egl/libglamoregl.so"; }
 
 # 装上自建 DDX + Xorg 核心 (幂等; 已在位则 build-xddx.sh 只覆盖不重备份)
 umd_install_ddx() {
@@ -171,6 +179,49 @@ umd_install_ddx() {
         log "DDX/Xorg 核心已安装 (md5 $(md5sum "$DDX_MODULE" 2>/dev/null | cut -d" " -f1))"
     else
         log "[WARN] DDX 安装失败 —— UMD 已部署, 继续 (Present 仍走系统 modesetting)"
+    fi
+}
+
+# 装上打了 blit 快路径补丁的 glamor 模块 (幂等)
+umd_install_glamor() {
+    local mod
+    mod=$(glamor_mod)
+    if [ ! -f "$mod" ]; then
+        log "[WARN] 未找到自建 glamor 产物: $mod"
+        log "       跳过 glamor 安装 —— 窗口态 Present 会退化为着色器拷贝 (慢 2.1x)"
+        log "       要构建: sudo XORG_SRC=$(xddx_src) ./tools/build-xglamor.sh"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将安装 glamor $mod -> $GLAMOR_MODULE (blit 快路径)"
+        return 0
+    fi
+    log "==== 安装 glamor blit 快路径模块 (源: $(xddx_src)) ===="
+    if XORG_SRC="$(xddx_src)" "$WORKDIR/tools/build-xglamor.sh" --install-only; then
+        log "glamor 已安装 (md5 $(md5sum "$GLAMOR_MODULE" 2>/dev/null | cut -d" " -f1))"
+    else
+        log "[WARN] glamor 安装失败 —— UMD 已部署, 继续 (Present 走着色器拷贝, 慢 2.1x)"
+    fi
+}
+
+# 只读报告: glamor blit 快路径是否在位
+report_glamor_state() {
+    local mod i
+    mod=$(glamor_mod)
+    if [ ! -f "$GLAMOR_MODULE" ]; then
+        echo "  [WARN] 缺 $GLAMOR_MODULE"
+        return 0
+    fi
+    i=$(md5sum "$GLAMOR_MODULE" 2>/dev/null | cut -d" " -f1)
+    if strings "$GLAMOR_MODULE" 2>/dev/null | grep -q "GLAMOR_NO_BLIT"; then
+        if [ -f "$mod" ] && [ "$i" != "$(md5sum "$mod" 2>/dev/null | cut -d" " -f1)" ]; then
+            echo "  [WARN] glamor blit 快路径在位但非当前构建 (${i:0:12}) —— 跑 umd install 更新"
+        else
+            echo "  [OK] glamor blit 快路径在位 (${i:0:12})"
+        fi
+    else
+        echo "  [WARN] glamor 是发行版原版 —— 窗口态 Present 走着色器拷贝, 慢 2.1x"
+        echo "         补装: sudo XORG_SRC=$(xddx_src) ./tools/build-xglamor.sh"
     fi
 }
 
@@ -456,24 +507,9 @@ umd_check() {
     systemctl cat lightdm.service >/dev/null 2>&1 && echo "  [OK] lightdm.service 存在" || { echo "  [FAIL] 无 lightdm"; rc=1; }
     [ -e /dev/dri/renderD128 ] && echo "  [OK] /dev/dri/renderD128" || { echo "  [FAIL] 无 render 节点"; rc=1; }
 
-    # glamor blit 快路径补丁 —— 它装在 /usr/lib/xorg/modules/libglamoregl.so,
-    # **不受本脚本管理**。ostree 部署切换会把该文件换回发行版原版, 于是 present
-    # 从 ~0.25ms 静默退化到 ~0.90ms (2026-11-18 实测: 60ecd5a4 原版 vs 6a1c6822 补丁版),
-    # glmark2 廉价场景掉一半。这里只报警不改动, 避免切换流程引入额外风险。
-    local gmod=/usr/lib/xorg/modules/libglamoregl.so
-    if [ -f "$gmod" ]; then
-        if strings "$gmod" 2>/dev/null | grep -q 'GLAMOR_NO_BLIT'; then
-            echo "  [OK] glamor blit 快路径补丁在位 (libglamoregl.so 含 GLAMOR_NO_BLIT)"
-        else
-            echo "  [WARN] libglamoregl.so 缺 glamor blit 快路径补丁 —— present 会慢 ~2.6×"
-            echo "         修: ./tools/build-xglamor.sh --build 后 sudo ./tools/build-xglamor.sh, 再重启 X"
-        fi
-    else
-        echo "  [WARN] 未找到 $gmod (glamor 不可用)"
-    fi
-
     # 自建 DDX / Xorg 核心 —— 换栈时必须与 UMD 同步, 否则 Present 路径对不上
     report_ddx_state
+    report_glamor_state
 
     # 部署目录可写性 —— deepin 不可变根会把 /usr 挂成 ro overlay,
     # VA/VDPAU/DRI-glVND 目录不可写则 install 必失败 (03:24 实测 vdpau ln 报错)
@@ -868,6 +904,7 @@ umd_install() {
     # DDX + Xorg 核心一起装 —— 只换 UMD 的话 Present 仍走系统 modesetting:
     # 窗口态多一次整帧拷贝, 全屏也不会走主平面 flip (§11.31/§11.32)
     [ "$no_ddx" = 1 ] || umd_install_ddx
+    [ "$no_ddx" = 1 ] || umd_install_glamor
     umd_activate
 }
 
@@ -931,6 +968,10 @@ umd_do_rollback() {
     if [ -f "$DDX_BACKUP" ] || [ -f "$XORG_CORE_BACKUP" ] || [ -f "$DDX_CONF" ]; then
         log "还原系统 DDX / Xorg 核心..."
         XORG_SRC="$(xddx_src)" "$WORKDIR/tools/build-xddx.sh" --rollback || log "[WARN] DDX 回滚失败, 请手动检查 $DDX_MODULE"
+    fi
+    if [ -f "$GLAMOR_BACKUP" ]; then
+        log "还原系统 glamor 模块..."
+        XORG_SRC="$(xddx_src)" "$WORKDIR/tools/build-xglamor.sh" --rollback || log "[WARN] glamor 回滚失败, 请手动检查 $GLAMOR_MODULE"
     fi
     ldconfig
     echo "system-restored $(date '+%F %T') reason=$reason" > "$STATE_FILE"
@@ -2560,6 +2601,7 @@ all_install() {
         log "阶段 1a  kmd_place_module : 构建 src/kernel-6.6, 备份内建 .ko, 放到 updates/dkms, depmod"
         log "阶段 1b  umd_deploy_files : 备份快照, 部署载荷到 $INST_DIR, ldconfig 优先, 软链, ICD/env"
         [ "$no_ddx" = 1 ] || log "阶段 1c  umd_install_ddx  : 装自建 DDX + 打了 present overlay 补丁的 Xorg 核心"
+        [ "$no_ddx" = 1 ] || log "阶段 1d  umd_install_glamor: 装打了 blit 快路径补丁的 glamor 模块"
         log "阶段 2   stop_display (仅此一次) + kmd_reload_module (modprobe -r / modprobe)"
         log "阶段 3   umd_activate : 起看门狗, 重启 lightdm, 等 glamor, umd_verify"
         log "阶段 4   kmd_verify"
@@ -2581,6 +2623,7 @@ all_install() {
     kmd_place_module
     umd_deploy_files "$force"
     [ "$no_ddx" = 1 ] || umd_install_ddx
+    [ "$no_ddx" = 1 ] || umd_install_glamor
 
     # --- 阶段 2: 停一次 lightdm, 换 KMD 模块 ---
     stop_display

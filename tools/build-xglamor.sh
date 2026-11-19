@@ -9,6 +9,7 @@
 # 用法：
 #   sudo ./tools/build-xglamor.sh              # 构建 + 安装（原文件自动备份）
 #   sudo ./tools/build-xglamor.sh --build      # 只构建，不安装
+#   sudo ./tools/build-xglamor.sh --install-only  # 只安装已构建的产物（不编译）
 #   sudo ./tools/build-xglamor.sh --rollback   # 还原系统原有的 libglamoregl.so
 #   sudo ./tools/build-xglamor.sh --test       # 只打印判断，不改系统
 #
@@ -32,12 +33,14 @@ MODULE=/usr/lib/xorg/modules/libglamoregl.so
 BACKUP=$MODULE.mwv207-orig
 
 ACTION=install
+INSTALL_ONLY=0
 case "${1:-}" in
-    --build)    ACTION=build ;;
-    --rollback) ACTION=rollback ;;
-    --test)     ACTION=test ;;
-    "")         ;;
-    *) echo "用法: $0 [--build|--rollback|--test]" >&2; exit 1 ;;
+    --build)        ACTION=build ;;
+    --install-only) ACTION=install; INSTALL_ONLY=1 ;;
+    --rollback)     ACTION=rollback ;;
+    --test)         ACTION=test ;;
+    "")             ;;
+    *) echo "用法: $0 [--build|--install-only|--rollback|--test]" >&2; exit 1 ;;
 esac
 
 if [ "$ACTION" = rollback ]; then
@@ -61,6 +64,7 @@ if [ "$ACTION" = install ] && [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+if [ "$INSTALL_ONLY" != 1 ]; then
 if [ ! -d "$SRC" ]; then
     echo "== 下载 xorg-server $XORG_VER 源码到 $SRC"
     ARCHIVE=/tmp/xserver-xorg-server-$XORG_VER.tar.gz
@@ -92,6 +96,8 @@ if [ ! -f "$SRC/build/build.ninja" ]; then
 fi
 ninja -C "$SRC/build"
 
+fi  # INSTALL_ONLY
+
 BUILT="$SRC/build/hw/xfree86/glamor_egl/libglamoregl.so"
 [ -f "$BUILT" ] || { echo "构建产物缺失: $BUILT" >&2; exit 1; }
 echo "== 产物: $BUILT"
@@ -102,9 +108,13 @@ if [ "$ACTION" = build ]; then
     exit 0
 fi
 
-echo "== 备份并按装"
+echo "== 备份并安装"
 [ -f "$BACKUP" ] || cp -a "$MODULE" "$BACKUP"
-cp -a "$BUILT" "$MODULE"
+# 原子替换: 运行中的 Xorg 已 mmap 该 .so, 原地 cp 会截断+重写同一 inode,
+# 触发 SIGBUS/段错误 (2026-11-19 实测把 X 打挂过一次)。先写临时文件再 mv。
+cp -a "$BUILT" "$MODULE.new"
+chmod 0755 "$MODULE.new"
+mv -f "$MODULE.new" "$MODULE"
 ls -l "$MODULE"
 echo
 echo "已安装。验证："
