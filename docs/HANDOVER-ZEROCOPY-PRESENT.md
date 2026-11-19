@@ -2392,3 +2392,120 @@ FPS 与窗口面积**完全无关**（247 ± 0.5，300² 与 1200×900 一样）
   overlay 在当前栈上**没有能赢的位置**，保持默认关闭。
 - 如果将来还要用 overlay，唯一有意义的改造是让完成事件在「下一块缓冲确实
   上屏」时才释放（多缓冲 + 精确 fence），收益上限也只是 copy 路径的水平。
+
+### 11.34 整面回读提速：回读暂存从 GTT 改到 VRAM，整面 2.8 ms → 2.0 ms、100×100 3.3 ms → 0.57 ms（2026-11-19）
+
+§11.28 把整面回读慢归因于「硬件按整面转换、速率只有厂商的 1/4.6」。这一节继续
+往下拆，发现**大头其实不在转换引擎，而在转换的落点**。
+
+#### 11.34.1 厂商 `jmo_SURF_FillFromTile` 反汇编：不是窗口化 untile
+
+`objdump -d --start-address=0x42020`：
+
+```
+42020: ldr x20,[x19]                    ; surf = *ctx
+42024: mov w0,#0x41 ; bl jmo_HARDWARE_IsFeatureAvailable
+4202c: ldr w0,[x20,#4] ; cmp w0,#4      ; 检查 surf mode
+42038: ldr w0,[x20,#2112]               ; tile-status 启用计数
+4204c: ldr x0,[x20,#1520] ; ldr w0,[x0,x1,lsl#2]
+42054: cmp w0,#1                        ; TS 状态
+42058: beq .flush_pipe                  ; ==1 → jmo_HARDWARE_FlushPipe(NULL,NULL)
+42068: mov w1,#1 ; bl jmo_HARDWARE_DisableTileStatus  ; 否则落盘 TS
+4207c: movn w0,#0xc  (即 -13)           ; TS 状态异常
+```
+
+它只是「把 tile-status 落盘 / 关掉」的封装，等价于我们的 `mwv207_disable_tile()`，
+**没有矩形窗口参数**。也就是说厂商也没有「只转换一个 box」的硬件入口，窗口化
+untile 这条线索到此关闭。
+
+#### 11.34.2 回读路径拆解（`MWV207_READBACK_DEBUG=1`）
+
+在 `mwv207_resource.c` 的暂存创建 / blit 提交 / 等待三处插桩，输出
+`mwv207 readback: box=WxH vram=N create=… blit=… wait=…`：
+
+| box（源面 800×600） | create | blit 提交 | **wait** |
+|---|---|---|---|
+| 100×100 | 7–20 µs | 5–30 µs | **1.4–2.3 ms** |
+| 400×300 | 10–25 µs | 10–30 µs | **2.0–2.6 ms** |
+| 整面 | 15–30 µs | 15–40 µs | **1.9–2.4 ms** |
+
+源面换成 1920×1080，所有 wait 一起变成 5.2–6.9 ms。**wait 只跟源面面积走，与
+box 大小无关** —— 这与 §11.28 的结论一致（硬件按整面做 tiled→linear），但下面
+这一步才发现真正的放大器。
+
+用 3D 引擎（`pctx->blit()` → u_blitter，`MWV207_READBACK_3D=1`）重做同样的
+转换，1080p 整面 wait 仍是 5.7–7.4 ms：**不是引擎选择问题**。
+
+#### 11.34.3 真因：回读暂存落在 GTT
+
+`resource_create()`（`mwv207_resource.c:326`）里有一句
+
+```c
+if (res->base.usage & PIPE_USAGE_STAGING)
+   domain = MWV207_DOMAIN_GTT;
+```
+
+回读暂存是按 `PIPE_USAGE_STAGING | PIPE_BIND_LINEAR` 建的，于是落在系统内存
+（GTT）。而 BLT 引擎往 GTT 写是**病态慢**的：1×1 的 box 也要 1.7 ms，几乎与
+尺寸无关 —— 说明那是一个固定停顿，不是带宽问题。写 VRAM 则正常（整面 800×600
+约 0.15 ms，12 GB/s 量级）。
+
+#### 11.34.4 修复
+
+1. **回读暂存改 VRAM**：新增私有标志 `PIPE_RESOURCE_FLAG_DRV_PRIV<<3`，
+   `resource_create()` 里优先于 STAGING 判断：
+   `if (flags & (DRV_PRIV<<3)) domain = MWV207_DOMAIN_VRAM;`
+   `transfer_map()` 只在「纯读回」时打这个标志（`MWV207_READBACK_VRAM`，默认开）。
+   写路径（上传）**必须留在 GTT**：CPU 写 GTT 是 cached 的 11.7 GB/s，写 VRAM
+   只有 ~2 GB/s。VRAM 分配失败时去掉标志自动退回 GTT。
+   效果：1×1 box 的 wait 从 1.7 ms 降到 **14 µs**。
+2. **DMA 阈值改按字节**：VRAM 暂存里的小块直接映射给 CPU 读更快（CPU 读 WC
+   约 0.18 GB/s），大块才值得 DMA 到 GTT（CPU 读 cached 约 13 GB/s，DMA 引擎
+   约 2.5 GB/s）。实测 100×100 直读 0.56 ms、走 DMA 1.28 ms；整面 800×600
+   直读 10.8 ms、走 DMA 1.84 ms。交叉点约 64 KB，故条件从「≥1024 px」改成
+   「`stride × height ≥ 64 KiB`」，另留 `MWV207_READBACK_NODMA` 做 A/B。
+3. 暂存复用环的命中条件补上 `flags` 比较，避免把上传用的 GTT 暂存当成回读
+   暂存复用（只是会慢，不会错）。
+
+#### 11.34.5 验证（全部 0 差异）
+
+| 探针 | 内容 | 结果 |
+|---|---|---|
+| `~/bench/cmp` | 800×600 RGBA8 / BGRA 读 / 1024×768，200 个 1px + 12 个 64×64 + 24 个 16×16 对比整面 | `mismatch bytes=0`（快速路径与 `FAST=0` 各跑一遍） |
+| `~/bench/tiledump` | 15 个固定 box（含 255,255 1×1） | 15/15 `maxdiff=0` |
+| `~/bench/bigbox` | 400×300 @137,91 位置编码图，逐像素自校验，源面 800×600 与 1600×1200 | `bad=0 maxdiff=1`（±1 是 8 bit 量化） |
+| `~/bench/roprobe` | 64×64 @13,29 | `maxdiff=0` |
+| `~/bench/tsprobe` | clear / 局部绘制四个场景 | 像素值与改前一致 |
+
+#### 11.34.6 性能（readbench，8 帧均值）
+
+| 场景 | 改前（GTT 暂存） | 改后（VRAM 暂存） | 提升 |
+|---|---|---|---|
+| 800×600 draw+1px | 117 µs | 125 µs | ≈1×（快速路径，未受影响） |
+| 800×600 clear+draw+1px | 391 µs | 267 µs | 1.5× |
+| 800×600 clear+draw+100×100 | 2752 µs | **1113 µs** | **2.5×** |
+| 800×600 clear+draw+整面 | 3859 µs | **2074 µs** | **1.9×** |
+| 1920×1080 draw+1px | 629 µs | 413 µs | 1.5× |
+| 1920×1080 clear+draw+100×100 | 7054 µs | **1711 µs** | **4.1×** |
+| 1920×1080 clear+draw+整面 | 12062 µs | **6263 µs** | **1.9×** |
+
+整面 `glReadPixels`（`~/bench/bigread`，§11.28 同口径）：
+
+| 面 | §11.28 | 现在 | 厂商 |
+|---|---|---|---|
+| 800×600 整面 | 2816–3027 µs（0.16 Gpx/s） | **2008 µs（0.24 Gpx/s）** | 263 µs |
+| 1920×1080 整面 | 7546–9554 µs（0.28 Gpx/s） | **5469 µs（0.38 Gpx/s）** | — |
+| 1 px（800×600 / 1080p） | 1.58 ms / 4.06 ms | **4.5 µs / 7.2 µs** | — |
+
+小 box 回归：`readsize 800×600` 1px 仍是 115.6 µs（§11.29/§11.30 的快速路径没有回退）。
+
+#### 11.34.7 仍未解决
+
+- 整面回读剩下的成本是 DMA：1.84 MB / 2.5 GB/s ≈ 0.7–1.4 ms，加上 CPU 从 GTT
+  拷到用户缓冲（0.14 ms）与 BLT 0.15 ms，合计 ≈ 2 ms。厂商 263 µs（≈7 GB/s）
+  说明它的呈现缓冲本来就在 CPU 能直接高速读的内存里；我们若要把这条路走通，
+  需要「GPU 直接写 CPU 可见内存」的快速路径（BLT 写 GTT 目前是 27 MB/s 量级），
+  而 `DRM_IOCTL_MWV207_GEM_CREATE`（`src/kernel-6.6/mwv207_drm.h:149`）没有缓存
+  属性 flag，uapi 侧没有可调项。
+- DMA 引擎 2.5 GB/s 是否为硬上限尚未验证（命令格式见 `mwv207_cmd.c:258`，
+  只有 src/dst addr+stride, width, height 六个参数）。
