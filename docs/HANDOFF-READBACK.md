@@ -67,7 +67,8 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 - 客户端实际加载的 UMD 是 `/usr/local/lib/mwv207-oss/mwv207_dri.so`（md5 `bdd1217bf80b9cd7873ed778a9599d64`，HEAD 构建 + `RUNPATH=$ORIGIN`）；`libmwv207_dri.so` 只是构建树产物名，装它不会生效（§11.36.4）
 - DDX `mwv207oss_drv.so` md5 `8f9305e7ec743eabc961dc4043faf082`（overlay 默认关、全屏强制 flip、EBUSY 推迟完成）
 - **默认行为**：全屏 Present 走主平面 page flip；窗口态走 glamor 拷贝；零拷贝 overlay 需 `Option "OverlayEnable" "On"` 且只服务非全屏窗口
-- git：见本条提交，工作树干净；文档已追加 §11.29–§11.36；两栈基线在 `tests/perf-probes/results/{oss,vendor}-stack-20261119.txt`
+- git：见本条提交，工作树干净；文档已追加 §11.29–§11.38；两栈基线在 `tests/perf-probes/results/{oss,vendor}-stack-20261119.txt`
+- 2026-11-19 22:56 现场：glamor 模块为**干净发布构建**（`/usr/lib/xorg/modules/libglamoregl.so` md5 `5306a7d519dd96e61b337a19de2f0170`，含 0001 blit 快路径 + `GLAMOR_NO_BLIT` 开关，无 `MWV207DBG` 诊断）；诊断版留在 `~/bench/libglamoregl-debug.so`（md5 `8611ad7f946ec6108746d2c6d1de4f9b`），需要 A/B 时再原子替换。§11.38 已证明 overlay 窗口态慢 11×（完成事件钉下一个 vblank），保持默认关闭。
 - 2026-11-19 18:45 现场变动：为加 `MWV207_RES_DEBUG` 诊断，我原地 `cp` 覆盖了 Xorg 已 mmap 的 `mwv207_dri.so`，Xorg 段错误，lightdm 把新 server 拉到 **`:1`**（原 `:0` 已结束）。当前 `DISPLAY=:1`；装机 UMD 是带诊断打印的构建（与 `payload-50` 的 MANIFEST 不一致，`umd verify` 会提示）。教训：装 `.so` 必须"写临时名 + `mv` 原子替换"，绝不能 `cp` 覆盖运行中进程已映射的文件。要回到干净载荷：`sudo ./switch-mwv207.sh umd install --force`
 - 脚本化安装已验证（2026-11-19 18:22 X 重启后）：DDX/Xorg 核心/UMD 三者 md5 与构建树一致（Xorg 核心 `91ee2d4bc2d75468099a0d2cdd230014`）；`umd verify` 全通过（glamor、VA-API、OpenCL、EGL 全管线）；回读 800×600 1px 3.2–3.4 µs / 整面 ≈1410 µs；glmark2 窗口 1270、全屏 522（与 §11.36 基线 1267/582 一致，全屏走主平面 flip，`grep -c "still busy"`=0）
 - 换栈入口已统一：`sudo ./switch-mwv207.sh umd install`（或 `all install`）现在同时装 UMD 载荷、自建 DDX `mwv207oss_drv.so` 与打了 present overlay 补丁的 Xorg 核心，回滚时一并还原；`--no-ddx` 可跳过。KMD 装完会重建 initramfs（否则重启仍加载旧模块）。当前载荷 `payload-50`（`24.1.2-fullstack-r40`）。

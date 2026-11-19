@@ -2769,3 +2769,70 @@ GLX pbuffer 永远是 X 侧 pixmap（`handle=1`、`modifier=LINEAR` 导入），
 - `framebench`：A 25.0、C 29.6（7.41 µs/draw）、D 8.08（2.02 µs/draw）；
 - `readsize` 1px（draw 后读）：109.7 µs @800×600、383.7 µs @1080p；
 - `bigread`：1px 3.38 µs、整面 1457.6 µs（0.33 Gpx/s）@800×600，4188.4 µs（0.50 Gpx/s）@1080p。
+
+### 11.38 窗口态零拷贝为什么不可能赢：overlay 完成事件钉在下一个 vblank（2026-11-19）
+
+§11.33 只给了现象（窗口态 overlay 固定 ~4 ms/帧，比拷贝慢 3–25×），本轮把机制挖到根，并确认 **不是配置问题，是架构问题**。
+
+#### 11.38.1 先纠正一个错误结论：glamor blit 快路径确实在工作
+
+§11.32 曾记"异步 blit / 快路径对 present 无影响"，那一轮的 A/B 是**无效实验**：`GLAMOR_NO_BLIT` 由 **X server 进程**读取（`patches/xserver/0001-glamor-blit-fast-path.patch:46`），在客户端命令行上设置传不进去。
+
+用文件旗标开关（`/tmp/mwv207-xg-dbg`、`/tmp/mwv207-xg-noblit`，见 §11.38.5）在服务器进程内做 A/B 后，结论被推翻：
+
+| 路径 | A（仅 clear+swap） | B（满屏 quad+swap） |
+|---|---|---|
+| BLIT 快路径（默认） | **310.3 µs** | 554.1 µs |
+| 强制 shader 拷贝 | 656.9 µs | 893.1 µs |
+
+日志证据：`MWV207DBG: blit=850 shader=0 | last: BLIT 800x600 -> 1920x1080 nbox=1`；强制后变成 `blit=1521 shader=579 | last: SHADER ...`。⇒ **present 拷贝 100% 走 blit，且比 shader 快 2.1×（346 µs/帧）**。所以窗口态现在的 0.30 ms @800×600 已经是 blit 引擎速度，不是"还没走快路径"。
+
+#### 11.38.2 overlay 实测：比 blit 慢 11×
+
+`Option "OverlayEnable" "On"` + `systemctl restart lightdm`：
+
+- `swapcost 800 600 300`：A **3482.3 µs**（287 FPS）、B 3632.4 µs、B−A 150.1 µs；
+- `glmark2 -b build:duration=3 --size 800x600`：**278 FPS（FrameTime 3.608 ms）、Score 277**；
+- 对照 blit 路径：310 µs / 3222 FPS ⇒ **overlay 慢 11.2×**。
+
+#### 11.38.3 机制：完成事件固定延后一个 vblank，客户端缓冲被钉死
+
+链条（全部在 core / DDX 里，不是驱动问题）：
+
+1. `present_execute()` 走 overlay 分支后**直接 return**（`present_scmd.c`：`if ((*info->overlay_flip)(...)) return;`），不设置 window pixmap、不产生 damage；
+2. 我们的 `mwx_present_overlay_flip()` 成功提交 WIN0 后调 `mwx_present_overlay_complete()`，后者用 **`mwx_queue_vblank(xf86_crtc, MS_QUEUE_RELATIVE, 0, NULL, seq)`** 把完成事件排到**下一个 vblank**（`src/xddx-mwv207/present.c:567`）；
+3. 该事件触发 `present_event_notify()` → `present_flip_notify()` → `present_vblank_notify(..., PresentCompleteModeFlip, ...)`；
+4. 客户端 `loader_dri3_helper.c` 收到 `PresentCompleteModeFlip` 才把 `max_num_back` 提到 3（`swap_interval>0`）或 4（`swap_interval==0`），**在此之前只有 2 个后备缓冲**（`dri3_update_max_num_back()`，default → 2）；
+5. 但每个缓冲从"提交"到"收到完成事件"要跨**至少一个完整 vblank（10 ms @100 Hz）**，于是吞吐 ≈ `max_num_back / 10 ms`：2 缓冲 → ~200 FPS、3 缓冲 → ~300 FPS、4 缓冲 → ~400 FPS。
+
+实测 278–287 FPS 正落在 3 缓冲那一档，与公式吻合。
+
+#### 11.38.4 为什么不能"立即完成"
+
+把 `mwx_present_overlay_complete()` 改成直接 `present_event_notify(event_id, 0, 0)` 可以让客户端立刻复用缓冲（吞吐上去），但**扫描器此刻可能还在读这块缓冲**：WIN0 是直接指向客户端 BO 的，没有 fence、没有拷贝，客户端一重画就会看到撕裂——这正是 §11.31 记录过的黑横条现象。所以：
+
+- **要零拷贝就必须接受"完成事件晚一个 vblank"**，也就必然被 2–4 个缓冲的池子限制在 200–400 FPS；
+- **要吞吐就必须让服务器拷贝**（拷贝完成后可以立即 `present_pixmap_idle`），也就是现在 blit 路径的 3000+ FPS。
+
+两者不可兼得，除非客户端把后备缓冲池做大（`LOADER_DRI3_MAX_BACK` 是编译期常量 4，见 `loader_dri3_helper.h:84`），而这是**我们的 libGL**（`nm -D /usr/local/lib/mwv207-oss/libGL.so.1 | grep -ci dri3` = 21，DRI3 loader 编在里面）——理论上可改，但即使改成 8 缓冲，也只是把上限抬到 ~800 FPS，仍远低于 blit 的 3000+，而且要改客户端的缓冲分配策略（显存占用翻倍）。
+
+#### 11.38.5 本轮新增的诊断设施（保留）
+
+- `patches/xserver/0002-glamor-debug-probe.patch` **重新生成**（原补丁在 0001 应用后 hunk 2/3 失配，导致 `mwv207_xg_noblit()` 定义了却没人调用，noblit 开关形同虚设）。现在按 0001 应用后的实际文件生成，三处改动齐全。
+- 用法：`XGLAMOR_DEBUG=1 XORG_SRC=$HOME/xsrc ./tools/build-xglamor.sh --build`，装好后
+  - `touch /tmp/mwv207-xg-dbg` → 每 50 次拷贝打一行 `MWV207DBG: blit=N shader=M | last: BLIT/SHADER WxH -> WxH nbox=K`（进 `/var/log/Xorg.<n>.log`）；
+  - `touch /tmp/mwv207-xg-noblit` → 强制走 shader 路径，做真 A/B。
+- 发布用的模块是**不带诊断**的干净构建（`strings libglamoregl.so | grep -c MWV207DBG` = 0，`GLAMOR_NO_BLIT` 开关保留 1 处）。
+- 装模块必须**原子替换**：`cp $B $M.new && chmod 0755 $M.new && mv -f $M.new $M`；直接 `cp` 覆盖正在被 Xorg mmap 的 `.so` 会让 Xorg 段错误（§11.37.4 已记录过一次）。
+
+#### 11.38.6 结论与取舍
+
+| 方案 | 窗口态 800×600 | 备注 |
+|---|---|---|
+| blit 拷贝（当前默认） | **300 µs / 3300 FPS** | 无撕裂；GPU 拷贝 + 立即完成 |
+| overlay 零拷贝 | 3482 µs / 287 FPS | 零拷贝但被 vblank 完成事件钉死 |
+| overlay + 立即完成 | 未知（吞吐会上去） | 有撕裂风险，等于放弃正确性 |
+
+**保持 overlay 默认关闭**（`OverlayEnable` 缺省 FALSE）是正确的：窗口态它慢 11×，全屏态又被 §11.31 的全屏强制 flip 规则接管。overlay 只在"窗口态 + 客户端愿意接受低帧率 + 想要零拷贝省电"时才值得开，而这与当前目标（吞吐）相反。
+
+剩余可动的方向只有一条：**让拷贝本身更快**——已经是 blit 引擎 18.4 GB/s（`glBlitFramebuffer` 探针 17.3 GB/s），要继续就得让扫描器能吃平铺缓冲（KMD 改 modifier，风险最高，§11.37 已排除）。
