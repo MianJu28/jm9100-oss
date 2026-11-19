@@ -1,0 +1,204 @@
+# suite stack=oss at 2026-11-19T18:53:46+08:00
+# kernel 6.6.159-arm64-desktop-hwe
+# oss srcversion  0424A72F6E0A1D5FB5CAE52
+# vendor srcversion -
+# env __GLX_VENDOR_LIBRARY_NAME=- LD_LIBRARY_PATH=-
+
+########## pass 1/1 ##########
+===== renderer =====
+    64x64   1px   :     5.38 us
+    64x64   full  :   349.20 us  (0.01 Gpx/s)
+
+===== xzbench =====
+[ctx ok]
+=== oss ===
+  [loop] 800x600 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaaacccdd470
+  [setup] shaders
+  [setup] linked
+  GL_RENDERER: MWV207 (JingjiaMicro Corporation) | 4.0 (Compatibility Profile) Mesa 24.1.2 (git-9466c83cfc)
+  [loop] measure
+  pbuffer  800x600  fill :  317.533 us/frame   0.662 ns/px    1.51 Gpx/s
+mwv207 flush: avg 3.9 us over 256 flushes (cbufs=1)
+mwv207 flush: avg 3.5 us over 512 flushes (cbufs=1)
+mwv207 flush: avg 3.3 us over 768 flushes (cbufs=1)
+  pbuffer  800x600  clear+fin:   42.390 us/frame
+  texture  800x600  fill :   85.562 us/frame   0.178 ns/px    5.61 Gpx/s
+mwv207 flush: avg 3.6 us over 1024 flushes (cbufs=1)
+  texture  800x600  clear+fin:   40.424 us/frame
+  texture  800x600  1px readback:  278.876 us/frame
+  [loop] 1920x1080 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaaacccdd470
+  [loop] measure
+  pbuffer 1920x1080 fill : 1466.815 us/frame   0.707 ns/px    1.41 Gpx/s
+mwv207 flush: avg 3.8 us over 1280 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 1536 flushes (cbufs=1)
+mwv207 flush: avg 3.7 us over 1792 flushes (cbufs=1)
+mwv207 flush: avg 3.6 us over 2048 flushes (cbufs=1)
+  pbuffer 1920x1080 clear+fin:   40.382 us/frame
+  texture 1920x1080 fill :  347.786 us/frame   0.168 ns/px    5.96 Gpx/s
+mwv207 flush: avg 3.8 us over 2304 flushes (cbufs=1)
+  texture 1920x1080 clear+fin:   29.999 us/frame
+  texture 1920x1080 1px readback: 1174.065 us/frame
+mwv207 flush: avg 3.8 us over 2560 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 2816 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 3072 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 3328 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 3584 flushes (cbufs=1)
+mwv207 flush: avg 3.8 us over 3840 flushes (cbufs=1)
+mwv207 flush: avg 3.7 us over 4096 flushes (cbufs=1)
+mwv207 flush: avg 3.7 us over 4352 flushes (cbufs=1)
+  empty glFinish :   19.565 us/call
+mwv207 flush: avg 3.6 us over 4608 flushes (cbufs=1)
+mwv207 flush: avg 3.5 us over 4864 flushes (cbufs=1)
+mwv207 flush: avg 3.4 us over 5120 flushes (cbufs=1)
+mwv207 flush: avg 3.2 us over 5376 flushes (cbufs=1)
+mwv207 flush: avg 3.2 us over 5632 flushes (cbufs=1)
+mwv207 flush: avg 3.1 us over 5888 flushes (cbufs=1)
+mwv207 flush: avg 3.0 us over 6144 flushes (cbufs=1)
+mwv207 flush: avg 2.9 us over 6400 flushes (cbufs=1)
+  empty glFlush  :    1.309 us/call
+
+===== fillbench =====
+GL_RENDERER: MWV207 (JingjiaMicro Corporation)
+fbo complete=1
+clear          :   0.0023 ms/frame
+quad fill      :   0.0820 ms/frame   5.85 Gpx/s
+tiny draw      :   1.3510 us/draw
+GL_RENDERER: MWV207 (JingjiaMicro Corporation)
+fbo complete=1
+clear          :   0.0063 ms/frame
+quad fill      :   0.3355 ms/frame   6.18 Gpx/s
+tiny draw      :   1.3398 us/draw
+
+===== framebench =====
+A clear+finish      :    25.00 us/frame
+B clear+1draw+finish:    26.54 us/frame
+C clear+04draw+finish:    29.62 us/frame  (7.41 us/draw marginal)
+D batch (1 finish)  :     8.08 us/frame  (2.02 us/draw)
+E empty glFinish    :    15.93 us/call
+A clear+finish      :    24.71 us/frame
+B clear+1draw+finish:    25.88 us/frame
+C clear+04draw+finish:    28.85 us/frame  (7.21 us/draw marginal)
+D batch (1 finish)  :     8.12 us/frame  (2.03 us/draw)
+E empty glFinish    :    16.32 us/call
+
+===== sync1 =====
+  1920x1080  renderer=MWV207 (JingjiaMicro Corporation)
+  finish     : 1964.351 us/frame
+mwv207 flush: avg 3.0 us over 256 flushes (cbufs=1)
+  flush      : 1871.492 us/frame
+  readpixels : 2096.987 us/frame
+
+===== readsize =====
+  renderer=MWV207 (JingjiaMicro Corporation)
+  surface   64x64   (   4096 px)  1px readback+draw:     23.5 us
+  surface  256x256  (  65536 px)  1px readback+draw:     35.0 us
+  surface  512x512  ( 262144 px)  1px readback+draw:     68.4 us
+  surface  800x600  ( 480000 px)  1px readback+draw:    109.7 us
+  surface 1024x1024 (1048576 px)  1px readback+draw:    204.9 us
+  surface 1920x1080 (2073600 px)  1px readback+draw:    383.7 us
+
+===== bigread =====
+   800x600  1px   :     3.38 us
+   800x600  full  :  1457.59 us  (0.33 Gpx/s)
+  1920x1080 1px   :     3.76 us
+  1920x1080 full  :  4188.43 us  (0.50 Gpx/s)
+
+===== readbench =====
+  renderer=MWV207 (JingjiaMicro Corporation)
+   800x600  A draw+1px 回读          :    108.1 us
+   800x600  B clear+draw+1px 回读    :    262.2 us
+   800x600  C clear+draw+100x100 回读:    445.9 us
+   800x600  D clear+draw+整面回读    :   1801.5 us
+  1920x1080 A draw+1px 回读          :    387.4 us
+  1920x1080 B clear+draw+1px 回读    :    913.9 us
+  1920x1080 C clear+draw+100x100 回读:   1126.5 us
+  1920x1080 D clear+draw+整面回读    :   4669.4 us
+
+===== glxgears =====
+512 frames in 5.0 seconds = 102.241 FPS
+500 frames in 5.0 seconds = 99.998 FPS
+504 frames in 5.0 seconds = 100.701 FPS
+500 frames in 5.0 seconds = 99.998 FPS
+
+===== glmark2 windowed 800x600 =====
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5:mwv207 flush: avg 14.6 us over 76288 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 76544 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 76800 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 77056 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 77312 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 77568 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 77824 flushes (cbufs=1)
+mwv207 flush: avg 14.6 us over 78080 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 78336 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 78592 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 78848 flushes (cbufs=1)
+ FPS: 1410 FrameTime: 0.709 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5:mwv207 flush: avg 14.5 us over 79104 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 79360 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 79616 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 79872 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 80128 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 80384 flushes (cbufs=1)
+mwv207 flush: avg 14.5 us over 80640 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 80896 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 81152 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 81408 flushes (cbufs=1)
+ FPS: 1343 FrameTime: 0.745 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5:mwv207 flush: avg 14.4 us over 81664 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 81920 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 82176 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 82432 flushes (cbufs=1)
+mwv207 flush: avg 14.4 us over 82688 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 82944 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 83200 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 83456 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 83712 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 83968 flushes (cbufs=1)
+mwv207 flush: avg 14.3 us over 84224 flushes (cbufs=1)
+ FPS: 1343 FrameTime: 0.745 ms
+=======================================================
+                                  glmark2 Score: 1273 
+=======================================================
+
+===== glmark2 fullscreen 1920x1080 =====
+mwv207 flush: avg 14.2 us over 27648 flushes (cbufs=1)
+mwv207 flush: avg 14.1 us over 27904 flushes (cbufs=1)
+ FPS: 552 FrameTime: 1.814 ms
+[conditionals] fragment-steps=0:vertex-steps=5:mwv207 flush: avg 14.1 us over 28160 flushes (cbufs=1)
+mwv207 flush: avg 14.0 us over 28416 flushes (cbufs=1)
+mwv207 flush: avg 14.0 us over 28672 flushes (cbufs=1)
+mwv207 flush: avg 13.9 us over 28928 flushes (cbufs=1)
+ FPS: 553 FrameTime: 1.808 ms
+[function] fragment-complexity=low:fragment-steps=5:mwv207 flush: avg 13.9 us over 29184 flushes (cbufs=1)
+mwv207 flush: avg 13.9 us over 29440 flushes (cbufs=1)
+mwv207 flush: avg 13.8 us over 29696 flushes (cbufs=1)
+mwv207 flush: avg 13.8 us over 29952 flushes (cbufs=1)
+mwv207 flush: avg 13.7 us over 30208 flushes (cbufs=1)
+ FPS: 554 FrameTime: 1.807 ms
+[function] fragment-complexity=medium:fragment-steps=5:mwv207 flush: avg 13.7 us over 30464 flushes (cbufs=1)
+mwv207 flush: avg 13.6 us over 30720 flushes (cbufs=1)
+mwv207 flush: avg 13.6 us over 30976 flushes (cbufs=1)
+mwv207 flush: avg 13.6 us over 31232 flushes (cbufs=1)
+ FPS: 554 FrameTime: 1.807 ms
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5:mwv207 flush: avg 13.5 us over 31488 flushes (cbufs=1)
+mwv207 flush: avg 13.5 us over 31744 flushes (cbufs=1)
+mwv207 flush: avg 13.5 us over 32000 flushes (cbufs=1)
+mwv207 flush: avg 13.4 us over 32256 flushes (cbufs=1)
+ FPS: 555 FrameTime: 1.803 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5:mwv207 flush: avg 13.4 us over 32512 flushes (cbufs=1)
+mwv207 flush: avg 13.3 us over 32768 flushes (cbufs=1)
+mwv207 flush: avg 13.3 us over 33024 flushes (cbufs=1)
+mwv207 flush: avg 13.3 us over 33280 flushes (cbufs=1)
+mwv207 flush: avg 13.2 us over 33536 flushes (cbufs=1)
+ FPS: 555 FrameTime: 1.803 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5:mwv207 flush: avg 13.2 us over 33792 flushes (cbufs=1)
+mwv207 flush: avg 13.2 us over 34048 flushes (cbufs=1)
+mwv207 flush: avg 13.1 us over 34304 flushes (cbufs=1)
+mwv207 flush: avg 13.1 us over 34560 flushes (cbufs=1)
+ FPS: 555 FrameTime: 1.803 ms
+=======================================================
+                                  glmark2 Score: 523 
+=======================================================
+# done 2026-11-19T18:56:26+08:00
