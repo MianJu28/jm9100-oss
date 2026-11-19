@@ -55,6 +55,9 @@ enum mwv207_tile_mode {
 struct mwv207_transfer {
    struct pipe_transfer base;
    struct pipe_resource *staging_res;
+   /* 小块回读快速路径: 直接从平铺 BO 反平铺到这块 CPU 内存 (见
+    * mwv207_transfer_map 里的 MWV207_READBACK_FAST)。 */
+   void *fast_buf;
 };
 
 struct mwv207_tile_info {

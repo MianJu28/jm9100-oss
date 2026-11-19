@@ -27,6 +27,7 @@
 #include "util/u_inlines.h"
 #include "util/u_process.h"
 #include <string.h>
+#include <stdlib.h>
 #include "util/u_memory.h"
 #include "util/u_transfer.h"
 #include "util/format/u_format.h"
@@ -468,6 +469,127 @@ mwv207_wait_resource(struct pipe_context *pctx,
    mwv207_wait_resource_timeout(pctx, resource, OS_TIMEOUT_INFINITE);
 }
 
+/* ===== 小块回读快速路径 =====
+ * 实测(见 docs/HANDOFF-READBACK.md §11.28 与 reports/READBACK-PATH-20261113.md):
+ * 硬件做平铺->线性永远按整面算, 800x600 读 1 像素也要 1.5 ms。而小块回读
+ * 只需要把 box 覆盖到的几个 4x4 微瓦片拷出来, CPU 完全可以自己反平铺。
+ *
+ * 256x256 RGBA8 (stride=1024, SUPERTILED) 实测布局, 65536 个 4 字节字全部
+ * 与逐像素参考唯一匹配:
+ *   off(x,y) = 16384*((y>>6)*(stride/256) + (x>>6))     // 64x64 像素块, 行优先
+ *            + 4096*(((x>>5)&1) + 2*((y>>5)&1))         // 64->32 二分
+ *            + 1024*(((x>>4)&1) + 2*((y>>4)&1))         // 32->16
+ *            +  256*(((x>>3)&1) + 2*((y>>3)&1))         // 16->8
+ *            +   64*(((x>>2)&1) + 2*((y>>2)&1))         // 8->4 (4x4 微瓦片)
+ *            +    4*((y&3)*4 + (x&3));                  // 微瓦片内行优先
+ * 即 64->32->16->8->4 的递归 2x2 四叉树; 64x64 块按行优先铺满整面, 每块行
+ * 跨 stride*64 字节。只对 blocksize==4 的格式成立, 其它格式继续走 GPU。
+ *
+ * 正确性前提: tile-status 未处于 fast-clear 挂起状态 (ts.enable)。fast-clear
+ * 只记账不写像素, 此时像素内存里是旧内容, 必须让 GPU blit 去解析; 正常
+ * 渲染/clear 之后 ts.enable 为 false 且像素内存就是真实数据 (clear 也在
+ * disable_tile 时落盘), 已用 tsprobe 逐场景验证。
+ */
+#define MWV207_READBACK_FAST_MAX_PIXELS (64u * 64u)
+
+static void
+mwv207_readback_fast_copy(uint8_t *dst, const uint8_t *bo, uint32_t bo_stride,
+                          const struct pipe_box *box)
+{
+   const unsigned dst_stride = box->width * 4;
+   const uint32_t block_cols = bo_stride >> 8;
+
+   for (unsigned row = 0; row < box->height; row++) {
+      const unsigned y = box->y + row;
+      uint8_t *d = dst + (size_t)row * dst_stride;
+      const uint8_t *row_base = bo
+         + 16384u * ((y >> 6) * block_cols)
+         + 4096u * 2 * ((y >> 5) & 1) + 1024u * 2 * ((y >> 4) & 1)
+         + 256u * 2 * ((y >> 3) & 1) + 64u * 2 * ((y >> 2) & 1)
+         + 16u * (y & 3);
+      unsigned x = box->x, end = box->x + box->width;
+
+      while (x < end) {
+         const uint8_t *t = row_base
+            + 16384u * (x >> 6)
+            + 4096u * ((x >> 5) & 1) + 1024u * ((x >> 4) & 1)
+            + 256u * ((x >> 3) & 1) + 64u * ((x >> 2) & 1)
+            + 4u * (x & 3);
+         const unsigned n = MIN2(4u - (x & 3), end - x);
+
+         memcpy(d, t, n * 4);
+         d += n * 4;
+         x += n;
+      }
+   }
+}
+
+static bool
+mwv207_transfer_map_fast(struct pipe_context *pctx, struct mwv207_resource *res,
+                         unsigned level, const struct pipe_box *box,
+                         unsigned usage, struct mwv207_transfer *trans,
+                         void **out_ptr)
+{
+   struct mwv207_context *ctx = mwv207_context(pctx);
+   static int enabled = -1;
+   struct mwv207_level_info *lvl;
+   const uint8_t *bo;
+   uint8_t *buf;
+   size_t bytes;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("MWV207_READBACK_FAST", true);
+   if (!enabled)
+      return false;
+
+   if (!(usage & PIPE_MAP_READ) || (usage & PIPE_MAP_WRITE) ||
+       (usage & PIPE_MAP_UNSYNCHRONIZED))
+      return false;
+   /* 带线性影子(scanout)的资源有平铺<->线性双向同步状态, 不在这条路上赌 */
+   if (res->mode != MWV207_SUPERTILED || res->linear || res->need_decompress ||
+       res->sync_needed)
+      return false;
+   /* fast-clear 挂起时像素内存是旧内容, 交给 GPU blit */
+   if (res->ts.enable)
+      return false;
+   if (res->base.target != PIPE_TEXTURE_2D ||
+       res->base.array_size != 1 || res->base.depth0 != 1 ||
+       res->sample_info.is_msaa || res->res_128_bit)
+      return false;
+   if (level != 0 || box->z != 0 || box->depth != 1 ||
+       box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0)
+      return false;
+   if (util_format_get_blocksize(res->base.format) != 4)
+      return false;
+   if ((uint64_t)box->width * box->height > MWV207_READBACK_FAST_MAX_PIXELS)
+      return false;
+
+   lvl = &res->level_infos[level];
+   /* 布局前提: 64 像素对齐的非压缩平铺, stride 必是 256 的倍数 */
+   if (lvl->stride < 256 || (lvl->stride & 255) ||
+       (unsigned)box->x + box->width > lvl->alloced_width ||
+       (unsigned)box->y + box->height > lvl->alloced_height)
+      return false;
+
+   bo = ctx->ws->bo_map(ctx->ws, res->bo);
+   if (!bo)
+      return false;
+
+   bytes = (size_t)box->width * box->height * 4;
+   buf = malloc(bytes);
+   if (!buf)
+      return false;
+
+   mwv207_readback_fast_copy(buf, bo + res->offset + lvl->offset,
+                             lvl->stride, box);
+
+   trans->fast_buf = buf;
+   trans->base.stride = box->width * 4;
+   trans->base.layer_stride = bytes;
+   *out_ptr = buf;
+   return true;
+}
+
 static void *
 mwv207_transfer_map(struct pipe_context *pctx,
                     struct pipe_resource *pres,
@@ -530,6 +652,16 @@ mwv207_transfer_map(struct pipe_context *pctx,
    } else {
       if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
          mwv207_wait_resource(pctx, pres);
+
+      if (res->mode == MWV207_SUPERTILED) {
+         void *fast_ptr;
+
+         if (mwv207_transfer_map_fast(pctx, res, level, box, usage, trans,
+                                      &fast_ptr)) {
+            *transfer = &trans->base;
+            return fast_ptr;
+         }
+      }
 
       if (res->mode != MWV207_LINEAR) {
          struct pipe_resource templ = *pres;
@@ -712,6 +844,14 @@ mwv207_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
    struct mwv207_context *ctx = mwv207_context(pctx);
    struct mwv207_resource *res = mwv207_resource(ptrans->resource);
    struct mwv207_transfer *trans = (struct mwv207_transfer *)ptrans;
+
+   if (trans->fast_buf) {
+      free(trans->fast_buf);
+      trans->fast_buf = NULL;
+      pipe_resource_reference(&trans->base.resource, NULL);
+      slab_free(&ctx->transfer_pool, ptrans);
+      return;
+   }
 
    if (trans->staging_res) {
       struct mwv207_resource *staging_res = mwv207_resource(trans->staging_res);
