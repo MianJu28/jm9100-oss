@@ -2541,3 +2541,63 @@ DMA 根本没跑；`bo_wait` 因为等的是已完成的旧提交而立即返回
 想验证 DMA vs BLT 谁才是形状敏感的那一段，可以用 `MWV207_READBACK_DEBUG=1` 看
 `blit/wait` 与 `dma/wait` 两行：整面 800×600 是 blit≈220 µs、dma≈0.8–2.8 ms；而窄条
 box（如 32×2048）慢在主因为 BLT 要从平铺面里抽竖条，与 DMA 无关。
+\n
+### 11.35 DMA 是软件 LLI 链：允许跨行后整面回读再快 1.3×（2026-11-19）
+
+#### 11.35.1 结论：DMA 不是硬件 2D 引擎
+
+`src/kernel-6.6/mwv207_pipe_dma.c` 里的「DMA」是内核用 **LLI 链** 模拟出来的：
+`mwv207_pipe_dma_submit()` 把 `struct mwv207_dma_cmd` 展开成若干 `struct mwv207_lli`
+（十六字节的 sar/dar/ts/llp/ctl），再启动 DMA 通道。分段规则写在
+`cursor_seg_len()`：
+
+```c
+u64 len = cursor->line_pos + cursor->width - cursor->cur_pos;
+```
+
+即**每段永远不跨行**，整面 800×600 回读至少要 600 条 LLI。实测每条约 1.3 µs
+（`tests/perf-probes/shapebox`：同样 256 KB，2048×32 是 700 µs、32×2048 是 3002 µs），
+光描述符开销就 ~0.8 ms，正好是此前 DMA 等待 1.2 ms 的主体。
+
+#### 11.35.2 补丁：width == stride 时允许跨行
+
+`src/kernel-6.6/mwv207_pipe_dma.c`（+17/−1）：
+
+- `struct mwv207_dma_cursor` 增加 `bool contiguous;`；
+- `mwv207_cursor_init()` 里 `cursor->contiguous = (width == stride);`
+- `cursor_seg_len()`：连续模式下基准长度给 `U64_MAX`，仍由调用方的 `remain` 与物理页连续性
+  兜住；非连续模式行为不变；
+- `cursor_advance()`：连续模式只推进 `cur_pos` 并把 `line_pos` 跟随，不再跳到下一行行首。
+
+`width == stride` 只在「整行搬、各行首尾相接」时成立（整面回读/整面拷贝），子矩形读取
+（`width < stride`）完全走原路径。600 条 LLI 降到约 3 条。
+
+#### 11.35.3 验证
+
+| 检查 | 结果 |
+|---|---|
+| `~/bench/dmacheck 800 600` / `832 600`（逐帧换色） | `mismatched frames=0` |
+| `~/bench/cmp`（快速路径 + `MWV207_READBACK_FAST=0`） | 3 条 case 全 `mismatch bytes=0` |
+| `~/bench/bigbox 800 600` / `1600 1200`（子矩形 400×300 @137,91） | `bad=0 maxdiff=1` |
+| `~/bench/tiledump /tmp/ref4.rgba` | 15/15 `maxdiff=0` |
+| `~/bench/roprobe` 64×64 @13,29 | `maxdiff=0` |
+
+#### 11.35.4 性能（KMD `srcversion=0424A72F6E0A1D5FB5CAE52`）
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| `bigread` 800×600 整面 | 2008 µs（0.24 Gpx/s） | **1519.8 µs（0.32 Gpx/s）** |
+| `bigread` 1920×1080 整面 | 5469 µs（0.38 Gpx/s） | **4237.7 µs（0.49 Gpx/s）** |
+| `readbench` D 800×600 | 2074 µs | **1811.6 µs** |
+| `readbench` D 1920×1080 | 6263 µs | **4850.0 µs** |
+| DMA 等待（1.92 MB） | 0.7–2.8 ms（中位 ≈1.2 ms） | **0.69–0.91 ms（≈2.8 GB/s）** |
+| BLT 等待（800×600 面） | ≈220 µs | ≈216 µs（不变） |
+
+#### 11.35.5 仍未解决
+
+- 剩下的 1.5 ms 里 DMA 仍占 ~0.7 ms（2.8 GB/s），BLT 0.22 ms，CPU 读 0.15–0.3 ms；
+  厂商 263 µs 的水平还差 5×。DMA 是否还能更快，取决于 GTT 目标的物理页连续性（TT 目标的
+  段长被 `dma_address[]` 的连续页数截断），没有从用户态控制的手段。
+- 部署坑：`tools/dkms-sync.sh` 只装 `updates/dkms/mwv207.ko`，**不会**重建 initramfs；
+  重启时内核从 initramfs 里的旧副本加载，`/sys/module/mwv207/srcversion` 不变。必须
+  `sudo update-initramfs -u -k $(uname -r)` 再重启。

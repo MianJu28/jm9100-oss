@@ -119,6 +119,10 @@ struct mwv207_dma_cursor {
 
 	u64 width;
 	u64 stride;
+	/* width == stride 时各行首尾相接: 允许一条 LLI 跨行, 把「每行一条
+	 * LLI」的分段数从 O(行数) 降到 O(物理连续段数)。整面回读/整面拷贝
+	 * 都是这种形状。 */
+	bool contiguous;
 };
 static inline void pipe_dma_write(struct mwv207_pipe_dma *pipe, u32 reg, u32 value)
 {
@@ -279,6 +283,7 @@ static void mwv207_cursor_init(struct mwv207_dma_cursor *cursor, struct mwv207_d
 {
 	cursor->width = width;
 	cursor->stride = stride;
+	cursor->contiguous = (width == stride);
 	cursor->is_vram = MWV207_DMA_IS_VRAM(loc->pg_nr_type);
 	if (cursor->is_vram) {
 		cursor->line_pos = loc->base + loc->offset;
@@ -306,7 +311,12 @@ static void mwv207_cursor_reset(struct mwv207_dma_cursor *cursor, struct mwv207_
 
 static inline u64 cursor_seg_len(struct mwv207_dma_cursor *cursor)
 {
-	u64 len = cursor->line_pos + cursor->width - cursor->cur_pos;
+	u64 len;
+
+	if (cursor->contiguous)
+		len = U64_MAX;   /* 由调用方的 remain / 物理连续性兜住 */
+	else
+		len = cursor->line_pos + cursor->width - cursor->cur_pos;
 	u64 offset, idx, contig_len;
 
 	if (cursor->is_vram)
@@ -339,6 +349,12 @@ static inline u64 cursor_axi(struct mwv207_dma_cursor *cursor)
 static inline void cursor_advance(struct mwv207_dma_cursor *cursor, u64 len)
 {
 	u64 line_end = cursor->line_pos + cursor->width;
+
+	if (cursor->contiguous) {
+		cursor->cur_pos += len;
+		cursor->line_pos = cursor->cur_pos;
+		return;
+	}
 
 	/* 原实现 BUG_ON（用户态给的 width/stride/height 组合可能让它成立）。
 	 * 这里夹紧到行尾，保证填充循环一定推进、不会原地死循环。 */
