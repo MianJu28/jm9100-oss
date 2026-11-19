@@ -1539,7 +1539,7 @@ buffer 现在 memory type 是 TT，跨进程共享仍走 dma-buf，未见异常�
 量不出来；`FFMA`/`DIV` 还会改变浮点舍入，收益不明而需全量着色器回归，不值得为此改默认值。
 探针留在 `tests/shader-peephole/peep.c`，将来若有真实应用的着色器受此影响可直接复测。
 
-### JPEG baseline 解码调研（2026-11-13）：硬件报错，不实现
+### JPEG baseline 解码（2026-11-20）：已打通，1080p 76.8 dB / 4K 79.4 dB
 
 背景：`hw_build_id 0x1F76` 的能力表（`video-codec/mwv207/mwv207_video_dec_vpu_features_list.h`）
 里 `jpeg_support=1`、`jpeg_esupport=1`、`jpeg_prog_support=0`，而**同一张表**里
@@ -1695,6 +1695,71 @@ staging BO 的页面，拿到 ECS/表的确切字节。
   改为只在 buffer 0 **不以 `FF D8` 开头**时才跳过（对 H.264/HEVC 行为不变）。
 
 回归：`tools/vp9-regression.sh` **pass=19 fail=0**、`tests/query` **PASS=4 FAIL=0**。
+
+#### 2026-11-20 打通：三个真根因
+
+上一版“不实现”的结论是错的 —— 缺的不是厂商闭源的准备动作，而是三处我方代码问题。
+`e9d5386` 提交，1080p PSNR **76.82 dB**、4K **79.39 dB**，无 TDR。
+
+1. **KMD 完成判据错**（`src/kernel-6.6/mwv207_pipe_dec.c` `pipe_dec_polling()`）：
+   原 `if ((stat & 0x1100) != 0x1100) continue;` 要求 bit8 + bit12。对照厂商
+   `jmgpu_remote.c:2380` 的中断处理只判 `J9_SHANTIHS = 0x100`（bit8）。实测
+   H.264 期间 `peek 0x930004` 恒为 `0x1001100`（bit24+bit8+bit12），而 JPEG 的
+   `irq state = 0x00010102` 只有 bit8 —— **`0x1100` 掩码对 JPEG 永远不成立**，
+   fence 永不 signal，每帧 2 s TDR。改为 `!(stat & 0x100)` 后 TDR 消失。
+
+2. **`JMDEC_DEC_TAB_SWAP` 必须是 3**：厂商寄存器窗口 `0x008` 实测 `0x00003400`，
+   其中 bit12..15（`DEC_TAB_SWAP`）为 3；写 0 会让量化表按错误字节序读入，
+   解出的图像是噪声。注意 `0x008` 的 bit10 是 `CLK_GATE_E`，`0x454` 与 `0x3400`
+   在这一点上都为 1 —— 早期误判为 CLK_GATE 问题即源于此。
+
+3. **VA 前端没声明 JPEG**（`video-codec/mwv207_video_codec.c`）：
+   `mwv207_is_video_format_supported()` 的 profile switch 缺
+   `case PIPE_VIDEO_PROFILE_JPEG_BASELINE:`，落进 `default: ret = false`，
+   NV12 被拒，`get_screen_supported_va_rt_formats()` 因此不置 `VA_RT_FORMAT_YUV420`
+   —— 这就是 `vainfo` 里看不到 `VAProfileJPEGBaseline`、ffmpeg 报
+   “Hardware does not offer any usable surface formats” 的原因。
+
+另外补了两处接线：`mwv207_dec_jpeg_get_msg()` 里补
+`decoder->video_format = MWV207_VIDEO_FORMAT_JPEG;`（否则
+`mwv207_9200_video_dec_picture()` 不分发到 JPEG），以及 `jpeg_program_vendor()`
+补调 `mwv207_dec_set_common_config_regs()`（H.264/HEVC/VP9 每帧都调，JPEG 漏了）。
+
+**部署坑**：VA-API 走**独立**库 `/usr/lib/aarch64-linux-gnu/dri/mwv207_drv_video.so`
+→ `/usr/local/lib/mwv207-oss/libmwv207_drv_video.so`，构建产物在
+`build-full/src/gallium/targets/va/libmwv207_drv_video.so`。只装 `mwv207_dri.so`
+对 ffmpeg 解码**零影响**（实测输出 md5 逐字节不变）。
+
+**参考图生成铁律**：`ffmpeg -i X.jpg -vf "scale=in_range=full:out_range=full"
+-f rawvideo -pix_fmt nv12 ref.raw`。JPEG 是 `yuvj420p`（full range），默认转换会
+按 limited range 处理，PSNR 从 81 dB 掉到 28 dB，极易误判成解码错误。
+
+#### 仍未解决：宽度 slack ≥ 16 的图报 STRM_CORRUPTED
+
+硬件解码的 MCU 列数 = `ceil(w/128) × 8`，而 JPEG 流里实际 MCU 列数 = `ceil(w/16)`。
+两者不等时硬件把流读穿，报 `JMDEC_DEC_STRM_CORRUPTED`（bit1）+ 2 s TDR。
+
+| w | 硬件需要列数 | 流里实际 | 结果 |
+|---|---|---|---|
+| 256 | 16 | 16 | OK |
+| 320 | 24 | 20 | FAIL |
+| 370 | 24 | 24 | OK |
+| 448 | 32 | 28 | FAIL |
+| 500 | 32 | 32 | OK |
+| 1920 | 120 | 120 | OK |
+
+16 的倍数宽度里 **224/256 落在失败一侧**（含 320/352/400/448/720/800/1366/1440/1600）。
+
+决定性验证：把 384×240 的 JPEG 的 SOF 宽度字节改成 320（流里仍是 24 列），
+VAAPI 解码得到 **PSNR 35.61 dB、0 TDR** —— 证明瓶颈就是列数不匹配。
+
+**已试无效**：流缓冲尾部补零（8 KB / 按列位预算加大）、延长 `STREAM_LEN` 覆盖
+补零区。原因：JPEG 的 MCU 按**行优先**排列，缺口在**每一行末尾**而不是流末尾，
+末尾补零只覆盖最后一行。
+
+**可行方向**：① 逐 MCU 行插入补零 MCU（需完整 Huffman 解码才能定位行边界，
+成本高）；② 这类尺寸走软解兜底（正确性有保证，性能损失可接受，因为都是小图）；
+③ 查厂商 UMD 对 320 宽的处理方式（厂商 1.8.0 能正确解所有尺寸）。
 
 ### 每 draw CPU 与 present 拷贝的实测（2026-11-13 下午）：差距在 present，不在每 draw
 

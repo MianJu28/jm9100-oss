@@ -72,6 +72,13 @@ echo 666 | sudo -S -p "" env SUDO_PASS=666 DISPLAY=:0 ./tools/verify-overlay-pre
 - 2026-11-19 23:50 现场：glamor blit 快路径**已纳入换栈流程**（commit `84ec01c`）——`tools/build-xglamor.sh` 加 `--install-only` 与原子替换（`.new` + `mv`），`switch-mwv207.sh` 的 `umd install` / `all install`（阶段 1d）/ `umd check` / `umd_do_rollback` 都会带上它；`umd check` 输出 `[OK] glamor blit 快路径在位 (5306a7d519dd)`。以后 ostree 部署切换把 `libglamoregl.so` 换回原版后，跑一次 `umd install` 即可恢复，不再静默退化 2.1×。
 - 2026-11-19 18:45 现场变动：为加 `MWV207_RES_DEBUG` 诊断，我原地 `cp` 覆盖了 Xorg 已 mmap 的 `mwv207_dri.so`，Xorg 段错误，lightdm 把新 server 拉到 **`:1`**（原 `:0` 已结束）。当前 `DISPLAY=:1`；装机 UMD 是带诊断打印的构建（与 `payload-50` 的 MANIFEST 不一致，`umd verify` 会提示）。教训：装 `.so` 必须"写临时名 + `mv` 原子替换"，绝不能 `cp` 覆盖运行中进程已映射的文件。要回到干净载荷：`sudo ./switch-mwv207.sh umd install --force`
 - 脚本化安装已验证（2026-11-19 18:22 X 重启后）：DDX/Xorg 核心/UMD 三者 md5 与构建树一致（Xorg 核心 `91ee2d4bc2d75468099a0d2cdd230014`）；`umd verify` 全通过（glamor、VA-API、OpenCL、EGL 全管线）；回读 800×600 1px 3.2–3.4 µs / 整面 ≈1410 µs；glmark2 窗口 1270、全屏 522（与 §11.36 基线 1267/582 一致，全屏走主平面 flip，`grep -c "still busy"`=0）
+- 2026-11-20 01:32 现场：**JPEG baseline 硬件解码已打通**（commit `e9d5386`）——
+  KMD `srcversion` 仍是 `0424A72F6E0A1D5FB5CAE52`，但 `mwv207_pipe_dec.c` 的完成判据
+  改动需要重启才生效（当前运行中的模块还是旧的 `(stat & 0x1100)` 版本，
+  **不重启则 JPEG 仍 TDR**）。装机 VA 库 `/usr/local/lib/mwv207-oss/libmwv207_drv_video.so`
+  md5 `1ee8ac149e4272a7f2412bf40d2aa088`。`vainfo` 应报 `VAProfileJPEGBaseline : VAEntrypointVLD`。
+  1080p 76.82 dB / 4K 79.39 dB；**宽度 slack≥16 的图（320/448/720/800/1366/1440/1600 等，
+  16 的倍数里占 224/256）仍报 STRM_CORRUPTED**，详见 `docs/UNRESOLVED.md` 该节。
 - 换栈入口已统一：`sudo ./switch-mwv207.sh umd install`（或 `all install`）现在同时装 UMD 载荷、自建 DDX `mwv207oss_drv.so` 与打了 present overlay 补丁的 Xorg 核心，回滚时一并还原；`--no-ddx` 可跳过。KMD 装完会重建 initramfs（否则重启仍加载旧模块）。当前载荷 `payload-50`（`24.1.2-fullstack-r40`）。
 
 ## 五、硬约束
