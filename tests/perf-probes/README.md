@@ -47,3 +47,27 @@ gcc -O2 -o eglbench   eglbench.c   -lEGL -lGLESv2 -lm
 - 回读：1 像素 OSS 1793/8135 µs，厂商 263/807 µs，**厂商快 6.8–10×**（唯一真实落后项）。
 - 回读成本与读取像素数几乎无关（1px 1570 µs vs 整面 2829 µs），是**整面转换**的固定成本，
   且与 tile-status、暂存分配都无关。
+
+## 一键跑完整矩阵（跨栈对比用）
+
+`suite.sh` 把上面所有探针 + `glxgears` + `glmark2`（窗口 800x600 / 全屏 1920x1080）一次跑完：
+
+```bash
+STACK=oss    ./suite.sh                 # 我方 OSS 栈
+STACK=vendor ./suite.sh                 # 厂商栈：需要 __GLX_VENDOR_LIBRARY_NAME=mwv207 + 厂商 GL 库
+STACK=vendor VENDOR_LIBDIR=/tmp/vgl/usr/lib/aarch64-linux-gnu ./suite.sh
+PASSES=2 ./suite.sh                     # 连跑多遍，便于取 min
+```
+
+- 输出写 `$BENCH/suite-<stack>-<时间>.txt`（默认 `~/bench/`）；同一条命令也可以
+  `OUT=/tmp/x.txt` 指定位置。
+- 厂商 GL 库若不在系统里，可从 `ref/vendor-1.8.0/mwv207-dev_1.8.0.uos_arm64.deb`
+  `dpkg-deb -x` 解包，用 `VENDOR_LIBDIR` 指过去；不设 `__GLX_VENDOR_LIBRARY_NAME=mwv207`
+  会静默回落到 llvmpipe，量出来是软件渲染的数字。
+- **单次结果不可信**，至少两遍取 min（首遍常含预热开销，`pbuffer` 填充尤其明显）。
+
+留档结果在 `results/`：
+
+| 文件 | 内容 |
+|---|---|
+| `results/vendor-stack-20261119.txt` | 厂商栈基线（jmgpu 1.8.0 + GL 4.0 V1.8.0），含两遍原始日志与 min 汇总 |

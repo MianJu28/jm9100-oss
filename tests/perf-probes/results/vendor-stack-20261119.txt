@@ -1,0 +1,430 @@
+# 厂商栈性能基线（2026-11-19）—— 供后续跨栈/跨版本对比
+#
+# 机器: MWV207 / 1920x1080@100Hz HDMI-1 / kernel 6.6.159-arm64-desktop-hwe
+# 栈  : 厂商 KMD jmgpu 1.8.0 (srcversion 86E4A94E0A8D47041970A6A) + 厂商 GL "Jingjia JM9100 | 4.0 V1.8.0"
+# 环境: DISPLAY=:0
+#       __GLX_VENDOR_LIBRARY_NAME=mwv207
+#       LD_LIBRARY_PATH=<deb 解包目录>/usr/lib/aarch64-linux-gnu[:/mwv207]
+#       （厂商 GL 库来自 ref/vendor-1.8.0/mwv207-dev_1.8.0.uos_arm64.deb，
+#         dpkg-deb -x 解包到 /tmp/vgl；不设 __GLX_VENDOR_LIBRARY_NAME 会静默回落到 llvmpipe）
+# 方法: suite.sh 连跑两遍，下表取两遍中的较小值；两遍原始日志附在本文件末尾。
+# 注意: glmark2 的 FPS 是异步 swap 的吞吐（不受 100Hz 限制），只用于栈间对比，
+#       不代表实际显示帧率；glxgears 受 vsync 限制恒为 ~100 FPS。
+#
+# ── 汇总（两次取 min）────────────────────────────────────────────
+# 探针 / 口径                        厂商栈
+# xzbench texture 800x600 fill        350.6 us/frame   1.37 Gpx/s
+# xzbench texture 800x600 clear+fin   216.8 us/frame
+# xzbench texture 800x600 1px readbk  262.0 us/frame
+# xzbench texture 1920x1080 fill      361.3 us/frame   5.74 Gpx/s
+# xzbench texture 1920x1080 clear+fin 750.9 us/frame
+# xzbench texture 1920x1080 1px readbk 816.6 us/frame
+# xzbench pbuffer 800x600 fill        1312.7 us/frame  0.37 Gpx/s   (病态)
+# xzbench pbuffer 1920x1080 fill      280.9 us/frame   7.38 Gpx/s
+# fillbench 800x600  quad fill        0.0845 ms        5.68 Gpx/s
+# fillbench 800x600  clear            0.0931 ms
+# fillbench 800x600  tiny draw        2.086 us/draw
+# fillbench 1920x1080 quad fill       0.3530 ms        5.87 Gpx/s
+# fillbench 1920x1080 clear           0.3735 ms
+# fillbench 1920x1080 tiny draw       2.130 us/draw
+# framebench A clear+finish           32.22 us/frame
+# framebench B clear+1draw+finish     35.74 us/frame
+# framebench C clear+4draw+finish     37.90 us/frame   (9.47 us/draw 边际)
+# framebench D batch4,1fin            11.92 us/frame   (2.98 us/draw)
+# framebench E empty glFinish         29.93 us/call
+# sync1 1920x1080 finish              1065.4 us/frame
+# sync1 1920x1080 flush               1047.0 us/frame
+# sync1 1920x1080 readpixels          974.8 us/frame
+# readsize 800x600 draw+1px           132.5 us
+# readsize 1920x1080 draw+1px         429.1 us
+# bigread 800x600   1px               54.2 us
+# bigread 800x600   full              1180.5 us       0.41 Gpx/s
+# bigread 1920x1080 1px               54.6 us
+# bigread 1920x1080 full              2373.5 us       0.87 Gpx/s
+# readbench 800x600   A/B/C/D         158.3 / 234.1 / 264.8 / 1556.8 us
+# readbench 1920x1080 A/B/C/D         433.0 / 866.9 / 870.1 / 4002.4 us
+# glxgears 800x600 / 1920x1080        ~100 FPS (vsync 限)
+# glmark2 windowed 800x600            Score 5246
+# glmark2 fullscreen 1920x1080        Score 2622
+# vcap 自校验 bad=0；每次整面 glReadPixels 触发 3 次 jmo_HARDWARE_ResolveRect
+#
+# 消歧: readsize 的 "1px readback+draw" 是每轮先 draw 再读 1px；
+#       bigread 的 "1px" 是读之前不 draw，数量级差异来自是否要等刚提交的渲染。
+#
+########## 原始日志: 第 1 遍 ##########
+# vendor suite run at 2026-11-19T16:58:21+08:00
+# kernel 6.6.159-arm64-desktop-hwe; jmgpu srcversion 86E4A94E0A8D47041970A6A; README
+# env: __GLX_VENDOR_LIBRARY_NAME=mwv207 LD_LIBRARY_PATH=/tmp/vgl/usr/lib/aarch64-linux-gnu:/tmp/vgl/usr/lib/aarch64-linux-gnu/mwv207
+Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+HDMI-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 527mm x 296mm
+HDMI-2 disconnected (normal left inverted right x axis y axis)
+
+===== 0. renderer sanity (vcap) =====
+vcap: Jingjia Micro. | Jingjia JM9100 | 4.0 V1.8.0
+vcap: iter 0 bad=0
+vcap: iter 1 bad=0
+vcap: iter 2 bad=0
+
+===== 1. xzbench (fill/clear/1px readback) =====
+[ctx ok]
+=== vendor ===
+  [loop] 800x600 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaab0004f3c0
+  [setup] shaders
+  [setup] linked
+  GL_RENDERER: Jingjia JM9100 | 4.0 V1.8.0
+  [loop] measure
+  pbuffer  800x600  fill : 1345.081 us/frame   2.802 ns/px    0.36 Gpx/s
+  pbuffer  800x600  clear+fin: 1159.579 us/frame
+  texture  800x600  fill :  777.913 us/frame   1.621 ns/px    0.62 Gpx/s
+  texture  800x600  clear+fin:  216.843 us/frame
+  texture  800x600  1px readback:  271.059 us/frame
+  [loop] 1920x1080 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaab0004f3c0
+  [loop] measure
+  pbuffer 1920x1080 fill :  296.751 us/frame   0.143 ns/px    6.99 Gpx/s
+  pbuffer 1920x1080 clear+fin:  747.015 us/frame
+  texture 1920x1080 fill :  361.328 us/frame   0.174 ns/px    5.74 Gpx/s
+  texture 1920x1080 clear+fin:  751.743 us/frame
+  texture 1920x1080 1px readback:  816.560 us/frame
+/home/admin/bench/vendor-suite.sh: 第 16 行：197080 段错误               timeout 180 /home/admin/bench/xzbench vendor
+
+===== 2. fillbench 800x600 / 1920x1080 =====
+GL_RENDERER: Jingjia JM9100
+fbo complete=1
+clear          :   0.0949 ms/frame
+quad fill      :   0.0864 ms/frame   5.55 Gpx/s
+tiny draw      :   2.0862 us/draw
+GL_RENDERER: Jingjia JM9100
+fbo complete=1
+clear          :   0.3737 ms/frame
+quad fill      :   0.3541 ms/frame   5.86 Gpx/s
+tiny draw      :   2.2080 us/draw
+
+===== 3. framebench =====
+A clear+finish      :    32.41 us/frame
+B clear+1draw+finish:    35.74 us/frame
+C clear+04draw+finish:    37.90 us/frame  (9.47 us/draw marginal)
+D batch (1 finish)  :    11.92 us/frame  (2.98 us/draw)
+E empty glFinish    :    29.99 us/call
+A clear+finish      :    31.94 us/frame
+B clear+1draw+finish:    35.11 us/frame
+C clear+04draw+finish:    38.35 us/frame  (9.59 us/draw marginal)
+D batch (1 finish)  :    12.16 us/frame  (3.04 us/draw)
+E empty glFinish    :    30.06 us/call
+
+===== 4. sync1 =====
+  1920x1080  renderer=Jingjia JM9100
+  finish     : 1072.209 us/frame
+  flush      : 1060.219 us/frame
+  readpixels :  974.817 us/frame
+
+===== 5. readsize 800x600 (draw+1px) =====
+  renderer=Jingjia JM9100
+  surface   64x64   (   4096 px)  1px readback+draw:     59.3 us
+  surface  256x256  (  65536 px)  1px readback+draw:     60.1 us
+  surface  512x512  ( 262144 px)  1px readback+draw:     92.9 us
+  surface  800x600  ( 480000 px)  1px readback+draw:    132.5 us
+  surface 1024x1024 (1048576 px)  1px readback+draw:    238.0 us
+  surface 1920x1080 (2073600 px)  1px readback+draw:    429.1 us
+
+===== 6. bigread =====
+   800x600  1px   :    56.95 us
+   800x600  full  :  1180.53 us  (0.41 Gpx/s)
+  1920x1080 1px   :    54.60 us
+  1920x1080 full  :  2373.45 us  (0.87 Gpx/s)
+
+===== 7. readbench =====
+  renderer=Jingjia JM9100
+   800x600  A draw+1px 回读          :    174.7 us
+   800x600  B clear+draw+1px 回读    :    234.1 us
+   800x600  C clear+draw+100x100 回读:    265.5 us
+   800x600  D clear+draw+整面回读    :   1647.2 us
+  1920x1080 A draw+1px 回读          :    433.0 us
+  1920x1080 B clear+draw+1px 回读    :    866.9 us
+  1920x1080 C clear+draw+100x100 回读:    904.7 us
+  1920x1080 D clear+draw+整面回读    :   4002.4 us
+
+===== 8. glxgears 800x600 / 1920x1080 =====
+521 frames in 5.0 seconds = 103.997 FPS
+501 frames in 5.0 seconds = 100.025 FPS
+502 frames in 5.0 seconds = 100.230 FPS
+500 frames in 5.0 seconds = 99.978 FPS
+
+===== 9. glmark2 windowed 800x600 =====
+    GL_VERSION:     4.0 V1.8.0
+    Surface Config: buf=32 r=8 g=8 b=8 a=8 depth=24 stencil=8 samples=0
+    Surface Size:   800x600 windowed
+=======================================================
+[build] use-vbo=false: FPS: 6799 FrameTime: 0.147 ms
+[build] use-vbo=true: FPS: 15491 FrameTime: 0.065 ms
+[texture] texture-filter=nearest: FPS: 5698 FrameTime: 0.176 ms
+[texture] texture-filter=linear: FPS: 5545 FrameTime: 0.180 ms
+[texture] texture-filter=mipmap: FPS: 6598 FrameTime: 0.152 ms
+[shading] shading=gouraud: FPS: 6492 FrameTime: 0.154 ms
+[shading] shading=blinn-phong-inf: FPS: 6832 FrameTime: 0.146 ms
+[shading] shading=phong: FPS: 6485 FrameTime: 0.154 ms
+[shading] shading=cel: FPS: 6488 FrameTime: 0.154 ms
+[bump] bump-render=high-poly: FPS: 3977 FrameTime: 0.252 ms
+[bump] bump-render=normals: FPS: 11687 FrameTime: 0.086 ms
+[bump] bump-render=height: FPS: 10376 FrameTime: 0.096 ms
+[effect2d] kernel=0,1,0;1,-4,1;0,1,0;: FPS: 3563 FrameTime: 0.281 ms
+[effect2d] kernel=1,1,1,1,1;1,1,1,1,1;1,1,1,1,1;: FPS: 1648 FrameTime: 0.607 ms
+[pulsar] light=false:quads=5:texture=false: FPS: 10106 FrameTime: 0.099 ms
+[desktop] blur-radius=5:effect=blur:passes=1:separable=true:windows=4: FPS: 878 FrameTime: 1.140 ms
+[desktop] effect=shadow:windows=4: FPS: 1285 FrameTime: 0.778 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1258 FrameTime: 0.795 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=subdata: FPS: 1217 FrameTime: 0.822 ms
+[buffer] columns=200:interleave=true:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1596 FrameTime: 0.627 ms
+[ideas] speed=duration: FPS: 1538 FrameTime: 0.650 ms
+[jellyfish] <default>: FPS: 1238 FrameTime: 0.808 ms
+[terrain] <default>: FPS: 152 FrameTime: 6.615 ms
+[shadow] <default>: FPS: 1236 FrameTime: 0.809 ms
+[refract] <default>: FPS: 124 FrameTime: 8.088 ms
+[conditionals] fragment-steps=0:vertex-steps=0: FPS: 7205 FrameTime: 0.139 ms
+[conditionals] fragment-steps=5:vertex-steps=0: FPS: 6377 FrameTime: 0.157 ms
+[conditionals] fragment-steps=0:vertex-steps=5: FPS: 7211 FrameTime: 0.139 ms
+[function] fragment-complexity=low:fragment-steps=5: FPS: 6843 FrameTime: 0.146 ms
+[function] fragment-complexity=medium:fragment-steps=5: FPS: 6800 FrameTime: 0.147 ms
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5: FPS: 6815 FrameTime: 0.147 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5: FPS: 6806 FrameTime: 0.147 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5: FPS: 6796 FrameTime: 0.147 ms
+=======================================================
+                                  glmark2 Score: 5246 
+=======================================================
+
+===== 10. glmark2 fullscreen 1920x1080 =====
+    GL_VERSION:     4.0 V1.8.0
+    Surface Config: buf=32 r=8 g=8 b=8 a=8 depth=24 stencil=8 samples=0
+    Surface Size:   1920x1080 fullscreen
+=======================================================
+[build] use-vbo=false: FPS: 6271 FrameTime: 0.159 ms
+[build] use-vbo=true: FPS: 8004 FrameTime: 0.125 ms
+[texture] texture-filter=nearest: FPS: 3854 FrameTime: 0.259 ms
+[texture] texture-filter=linear: FPS: 3765 FrameTime: 0.266 ms
+[texture] texture-filter=mipmap: FPS: 3989 FrameTime: 0.251 ms
+[shading] shading=gouraud: FPS: 3175 FrameTime: 0.315 ms
+[shading] shading=blinn-phong-inf: FPS: 3216 FrameTime: 0.311 ms
+[shading] shading=phong: FPS: 3087 FrameTime: 0.324 ms
+[shading] shading=cel: FPS: 3019 FrameTime: 0.331 ms
+[bump] bump-render=high-poly: FPS: 3406 FrameTime: 0.294 ms
+[bump] bump-render=normals: FPS: 6349 FrameTime: 0.158 ms
+[bump] bump-render=height: FPS: 5673 FrameTime: 0.176 ms
+[effect2d] kernel=0,1,0;1,-4,1;0,1,0;: FPS: 1174 FrameTime: 0.852 ms
+[effect2d] kernel=1,1,1,1,1;1,1,1,1,1;1,1,1,1,1;: FPS: 432 FrameTime: 2.317 ms
+[pulsar] light=false:quads=5:texture=false: FPS: 3266 FrameTime: 0.306 ms
+[desktop] blur-radius=5:effect=blur:passes=1:separable=true:windows=4: FPS: 309 FrameTime: 3.241 ms
+[desktop] effect=shadow:windows=4: FPS: 394 FrameTime: 2.542 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 829 FrameTime: 1.206 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=subdata: FPS: 841 FrameTime: 1.190 ms
+[buffer] columns=200:interleave=true:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1044 FrameTime: 0.958 ms
+[ideas] speed=duration: FPS: 1227 FrameTime: 0.815 ms
+[jellyfish] <default>: FPS: 637 FrameTime: 1.572 ms
+[terrain] <default>: FPS: 63 FrameTime: 15.891 ms
+[shadow] <default>: FPS: 383 FrameTime: 2.615 ms
+[refract] <default>: FPS: 51 FrameTime: 19.957 ms
+[conditionals] fragment-steps=0:vertex-steps=0: FPS: 2927 FrameTime: 0.342 ms
+[conditionals] fragment-steps=5:vertex-steps=0: FPS: 2236 FrameTime: 0.447 ms
+[conditionals] fragment-steps=0:vertex-steps=5: FPS: 2968 FrameTime: 0.337 ms
+[function] fragment-complexity=low:fragment-steps=5: FPS: 2840 FrameTime: 0.352 ms
+[function] fragment-complexity=medium:fragment-steps=5: FPS: 2681 FrameTime: 0.373 ms
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5: FPS: 2814 FrameTime: 0.355 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5: FPS: 2839 FrameTime: 0.352 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5: FPS: 2809 FrameTime: 0.356 ms
+=======================================================
+                                  glmark2 Score: 2622 
+=======================================================
+
+===== 11. vendor resolve calls per readback (vcapshim) =====
+ResolveRect calls: 3
+
+# done 2026-11-19T17:01:10+08:00
+
+########## 原始日志: 第 2 遍 ##########
+# vendor suite run at 2026-11-19T17:03:45+08:00
+# kernel 6.6.159-arm64-desktop-hwe; jmgpu srcversion 86E4A94E0A8D47041970A6A; README
+# env: __GLX_VENDOR_LIBRARY_NAME=mwv207 LD_LIBRARY_PATH=/tmp/vgl/usr/lib/aarch64-linux-gnu:/tmp/vgl/usr/lib/aarch64-linux-gnu/mwv207
+Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+HDMI-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 527mm x 296mm
+HDMI-2 disconnected (normal left inverted right x axis y axis)
+
+===== 0. renderer sanity (vcap) =====
+vcap: Jingjia Micro. | Jingjia JM9100 | 4.0 V1.8.0
+vcap: iter 0 bad=0
+vcap: iter 1 bad=0
+vcap: iter 2 bad=0
+
+===== 1. xzbench (fill/clear/1px readback) =====
+[ctx ok]
+=== vendor ===
+  [loop] 800x600 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaaadb7d93c0
+  [setup] shaders
+  [setup] linked
+  GL_RENDERER: Jingjia JM9100 | 4.0 V1.8.0
+  [loop] measure
+  pbuffer  800x600  fill : 1312.723 us/frame   2.735 ns/px    0.37 Gpx/s
+  pbuffer  800x600  clear+fin: 1177.575 us/frame
+  texture  800x600  fill :  350.584 us/frame   0.730 ns/px    1.37 Gpx/s
+  texture  800x600  clear+fin:  230.832 us/frame
+  texture  800x600  1px readback:  262.002 us/frame
+  [loop] 1920x1080 create pbuffer
+  [loop] makecurrent ok, ctx=0xaaaadb7d93c0
+  [loop] measure
+  pbuffer 1920x1080 fill :  280.928 us/frame   0.135 ns/px    7.38 Gpx/s
+  pbuffer 1920x1080 clear+fin:  756.009 us/frame
+  texture 1920x1080 fill :  361.276 us/frame   0.174 ns/px    5.74 Gpx/s
+  texture 1920x1080 clear+fin:  750.882 us/frame
+  texture 1920x1080 1px readback:  822.014 us/frame
+/home/admin/bench/vendor-suite-run2.sh: 第 16 行：240061 段错误               timeout 180 /home/admin/bench/xzbench vendor
+
+===== 2. fillbench 800x600 / 1920x1080 =====
+GL_RENDERER: Jingjia JM9100
+fbo complete=1
+clear          :   0.0931 ms/frame
+quad fill      :   0.0845 ms/frame   5.68 Gpx/s
+tiny draw      :   2.0910 us/draw
+GL_RENDERER: Jingjia JM9100
+fbo complete=1
+clear          :   0.3735 ms/frame
+quad fill      :   0.3530 ms/frame   5.87 Gpx/s
+tiny draw      :   2.1302 us/draw
+
+===== 3. framebench =====
+A clear+finish      :    32.22 us/frame
+B clear+1draw+finish:    36.43 us/frame
+C clear+04draw+finish:    39.31 us/frame  (9.83 us/draw marginal)
+D batch (1 finish)  :    11.98 us/frame  (2.99 us/draw)
+E empty glFinish    :    29.93 us/call
+A clear+finish      :    31.11 us/frame
+B clear+1draw+finish:    34.08 us/frame
+C clear+04draw+finish:    37.56 us/frame  (9.39 us/draw marginal)
+D batch (1 finish)  :    11.81 us/frame  (2.95 us/draw)
+E empty glFinish    :    28.89 us/call
+
+===== 4. sync1 =====
+  1920x1080  renderer=Jingjia JM9100
+  finish     : 1065.405 us/frame
+  flush      : 1046.985 us/frame
+  readpixels :  976.243 us/frame
+
+===== 5. readsize 800x600 (draw+1px) =====
+  renderer=Jingjia JM9100
+  surface   64x64   (   4096 px)  1px readback+draw:     61.5 us
+  surface  256x256  (  65536 px)  1px readback+draw:     61.3 us
+  surface  512x512  ( 262144 px)  1px readback+draw:     93.4 us
+  surface  800x600  ( 480000 px)  1px readback+draw:    137.5 us
+  surface 1024x1024 (1048576 px)  1px readback+draw:    226.0 us
+  surface 1920x1080 (2073600 px)  1px readback+draw:    430.0 us
+
+===== 6. bigread =====
+   800x600  1px   :    54.16 us
+   800x600  full  :  1247.44 us  (0.38 Gpx/s)
+  1920x1080 1px   :    55.69 us
+  1920x1080 full  :  2562.90 us  (0.81 Gpx/s)
+
+===== 7. readbench =====
+  renderer=Jingjia JM9100
+   800x600  A draw+1px 回读          :    158.3 us
+   800x600  B clear+draw+1px 回读    :    244.2 us
+   800x600  C clear+draw+100x100 回读:    264.8 us
+   800x600  D clear+draw+整面回读    :   1556.8 us
+  1920x1080 A draw+1px 回读          :    443.3 us
+  1920x1080 B clear+draw+1px 回读    :    874.1 us
+  1920x1080 C clear+draw+100x100 回读:    870.1 us
+  1920x1080 D clear+draw+整面回读    :   4122.9 us
+
+===== 8. glxgears 800x600 / 1920x1080 =====
+504 frames in 5.0 seconds = 100.726 FPS
+500 frames in 5.0 seconds = 99.984 FPS
+501 frames in 5.0 seconds = 100.193 FPS
+501 frames in 5.0 seconds = 99.999 FPS
+
+===== 9. glmark2 windowed 800x600 =====
+    GL_VERSION:     4.0 V1.8.0
+    Surface Config: buf=32 r=8 g=8 b=8 a=8 depth=24 stencil=8 samples=0
+    Surface Size:   800x600 windowed
+=======================================================
+[build] use-vbo=false: FPS: 4474 FrameTime: 0.224 ms
+[build] use-vbo=true: FPS: 16013 FrameTime: 0.062 ms
+[texture] texture-filter=nearest: FPS: 5674 FrameTime: 0.176 ms
+[texture] texture-filter=linear: FPS: 5541 FrameTime: 0.181 ms
+[texture] texture-filter=mipmap: FPS: 6631 FrameTime: 0.151 ms
+[shading] shading=gouraud: FPS: 6870 FrameTime: 0.146 ms
+[shading] shading=blinn-phong-inf: FPS: 6844 FrameTime: 0.146 ms
+[shading] shading=phong: FPS: 6469 FrameTime: 0.155 ms
+[shading] shading=cel: FPS: 6394 FrameTime: 0.156 ms
+[bump] bump-render=high-poly: FPS: 4016 FrameTime: 0.249 ms
+[bump] bump-render=normals: FPS: 11689 FrameTime: 0.086 ms
+[bump] bump-render=height: FPS: 10242 FrameTime: 0.098 ms
+[effect2d] kernel=0,1,0;1,-4,1;0,1,0;: FPS: 3563 FrameTime: 0.281 ms
+[effect2d] kernel=1,1,1,1,1;1,1,1,1,1;1,1,1,1,1;: FPS: 1666 FrameTime: 0.600 ms
+[pulsar] light=false:quads=5:texture=false: FPS: 10233 FrameTime: 0.098 ms
+[desktop] blur-radius=5:effect=blur:passes=1:separable=true:windows=4: FPS: 882 FrameTime: 1.134 ms
+[desktop] effect=shadow:windows=4: FPS: 1258 FrameTime: 0.795 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1237 FrameTime: 0.809 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=subdata: FPS: 1227 FrameTime: 0.816 ms
+[buffer] columns=200:interleave=true:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1618 FrameTime: 0.618 ms
+[ideas] speed=duration: FPS: 1619 FrameTime: 0.618 ms
+[jellyfish] <default>: FPS: 1199 FrameTime: 0.834 ms
+[terrain] <default>: FPS: 180 FrameTime: 5.560 ms
+[shadow] <default>: FPS: 1245 FrameTime: 0.804 ms
+[refract] <default>: FPS: 124 FrameTime: 8.082 ms
+[conditionals] fragment-steps=0:vertex-steps=0: FPS: 7187 FrameTime: 0.139 ms
+[conditionals] fragment-steps=5:vertex-steps=0: FPS: 6191 FrameTime: 0.162 ms
+[conditionals] fragment-steps=0:vertex-steps=5: FPS: 7177 FrameTime: 0.139 ms
+[function] fragment-complexity=low:fragment-steps=5: FPS: 6845 FrameTime: 0.146 ms
+[function] fragment-complexity=medium:fragment-steps=5: FPS: 6776 FrameTime: 0.148 ms
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5: FPS: 6797 FrameTime: 0.147 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5: FPS: 6834 FrameTime: 0.146 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5: FPS: 6785 FrameTime: 0.147 ms
+=======================================================
+                                  glmark2 Score: 5195 
+=======================================================
+
+===== 10. glmark2 fullscreen 1920x1080 =====
+    GL_VERSION:     4.0 V1.8.0
+    Surface Config: buf=32 r=8 g=8 b=8 a=8 depth=24 stencil=8 samples=0
+    Surface Size:   1920x1080 fullscreen
+=======================================================
+[build] use-vbo=false: FPS: 6582 FrameTime: 0.152 ms
+[build] use-vbo=true: FPS: 8021 FrameTime: 0.125 ms
+[texture] texture-filter=nearest: FPS: 3855 FrameTime: 0.259 ms
+[texture] texture-filter=linear: FPS: 3748 FrameTime: 0.267 ms
+[texture] texture-filter=mipmap: FPS: 4042 FrameTime: 0.247 ms
+[shading] shading=gouraud: FPS: 3163 FrameTime: 0.316 ms
+[shading] shading=blinn-phong-inf: FPS: 3125 FrameTime: 0.320 ms
+[shading] shading=phong: FPS: 3042 FrameTime: 0.329 ms
+[shading] shading=cel: FPS: 3047 FrameTime: 0.328 ms
+[bump] bump-render=high-poly: FPS: 3423 FrameTime: 0.292 ms
+[bump] bump-render=normals: FPS: 6414 FrameTime: 0.156 ms
+[bump] bump-render=height: FPS: 5620 FrameTime: 0.178 ms
+[effect2d] kernel=0,1,0;1,-4,1;0,1,0;: FPS: 1170 FrameTime: 0.855 ms
+[effect2d] kernel=1,1,1,1,1;1,1,1,1,1;1,1,1,1,1;: FPS: 425 FrameTime: 2.354 ms
+[pulsar] light=false:quads=5:texture=false: FPS: 3265 FrameTime: 0.306 ms
+[desktop] blur-radius=5:effect=blur:passes=1:separable=true:windows=4: FPS: 298 FrameTime: 3.356 ms
+[desktop] effect=shadow:windows=4: FPS: 382 FrameTime: 2.618 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 829 FrameTime: 1.206 ms
+[buffer] columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=subdata: FPS: 836 FrameTime: 1.196 ms
+[buffer] columns=200:interleave=true:update-dispersion=0.9:update-fraction=0.5:update-method=map: FPS: 1028 FrameTime: 0.973 ms
+[ideas] speed=duration: FPS: 1260 FrameTime: 0.794 ms
+[jellyfish] <default>: FPS: 660 FrameTime: 1.517 ms
+[terrain] <default>: FPS: 62 FrameTime: 16.151 ms
+[shadow] <default>: FPS: 382 FrameTime: 2.620 ms
+[refract] <default>: FPS: 51 FrameTime: 19.843 ms
+[conditionals] fragment-steps=0:vertex-steps=0: FPS: 2629 FrameTime: 0.380 ms
+[conditionals] fragment-steps=5:vertex-steps=0: FPS: 2248 FrameTime: 0.445 ms
+[conditionals] fragment-steps=0:vertex-steps=5: FPS: 2958 FrameTime: 0.338 ms
+[function] fragment-complexity=low:fragment-steps=5: FPS: 2717 FrameTime: 0.368 ms
+[function] fragment-complexity=medium:fragment-steps=5: FPS: 2673 FrameTime: 0.374 ms
+[loop] fragment-loop=false:fragment-steps=5:vertex-steps=5: FPS: 2819 FrameTime: 0.355 ms
+[loop] fragment-steps=5:fragment-uniform=false:vertex-steps=5: FPS: 2712 FrameTime: 0.369 ms
+[loop] fragment-steps=5:fragment-uniform=true:vertex-steps=5: FPS: 2944 FrameTime: 0.340 ms
+=======================================================
+                                  glmark2 Score: 2618 
+=======================================================
+
+===== 11. vendor resolve calls per readback (vcapshim) =====
+ResolveRect calls: 3
+
+# done 2026-11-19T17:06:34+08:00
