@@ -27,6 +27,24 @@
 
 #define DMA_MAX_LLI_COUNT    (0x400000 / sizeof(struct mwv207_lli))
 
+/* 调试用：覆盖 DMA 对齐粒度（0 = 按机型默认，lite=32 否则 64）。
+ * 只接受 32/64 —— DMA_CTL_ALIGNED 的 burst 编码只认这两个值，其它值会
+ * 落进 "burst=5" 分支，产生与实际对齐不符的描述符。 */
+static uint dma_alignment;
+module_param_named(dma_alignment, dma_alignment, uint, 0644);
+MODULE_PARM_DESC(dma_alignment, "DMA LLI 对齐粒度覆盖：0=默认, 32, 64");
+
+static bool dma_debug;
+module_param_named(dma_debug, dma_debug, bool, 0644);
+MODULE_PARM_DESC(dma_debug, "打印每次 DMA 提交的 LLI 分段");
+
+static uint pipe_dma_alignment(uint override)
+{
+	if (override == 32 || override == 64)
+		return override;
+	return 0;
+}
+
 #define DMA_TS_NOT_ALIGNED(size)  ((size) - 1)
 #define DMA_TS_ALIGNED(size, alignment)  (((size) >= (alignment)) ? ((size) / (alignment) - 1) : 0)
 #define DMA_CTL_NOT_ALIGNED ((1UL<<(63)) \
@@ -552,6 +570,10 @@ static struct dma_fence *mwv207_pipe_dma_submit(struct mwv207_pipe *mpipe,
 		len = min_t(u64, cursor_seg_len(&dst), len);
 		len = min_t(u64, len, remain);
 
+		if (dma_debug)
+			pr_info("mwv207 dma: lli[%u] len=%llu src_c=%d dst_c=%d\n",
+				pipe->cur_idx, (unsigned long long)len,
+				src.contiguous, dst.contiguous);
 		pipe_dma_fill_lli(pipe, cursor_axi(&src), cursor_axi(&dst), len);
 
 		cursor_advance(&src, len);
@@ -650,7 +672,20 @@ struct mwv207_pipe *mwv207_pipe_dma_create(struct mwv207_device *jdev, int unit,
 	 * */
 	pipe->coherent = true;
 
-	pipe->alignment = jdev->lite ? 32 : 64;
+	/* FIX(jm9100-oss): 对齐粒度做成可调，便于 A/B。
+	 * lite 机型原为 32（burst=5），但该机 PCIe 为 Gen3 x8(7.88GB/s)，
+	 * 实测 DMA 仅 2.7GB/s，离链路很远，对齐/burst 可能是限制因素。 */
+	{
+		uint ov = pipe_dma_alignment(dma_alignment);
+
+		pipe->alignment = ov ? ov : (jdev->lite ? 32 : 64);
+		if (dma_alignment && !ov)
+			pr_warn("mwv207: dma_alignment=%u 无效(只接受 32/64), 用默认 %u\n",
+				dma_alignment, pipe->alignment);
+		else if (ov)
+			pr_info("mwv207: DMA 对齐粒度被覆盖为 %u (默认 %u)\n",
+				ov, jdev->lite ? 32 : 64);
+	}
 	pipe->unit = unit;
 
 	/* N4: fence / 完成工作队列必须在下面那次 reset 之前就绪 */

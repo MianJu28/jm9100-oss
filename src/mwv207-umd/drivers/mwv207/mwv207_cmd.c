@@ -301,8 +301,22 @@ mwv207_dma(struct mwv207_context *ctx,
       *dma_buf++ = dst->level_infos[level].stride;
    }
 
-   *dma_buf++ = util_format_get_stride(psrc->format, box->width);
-   *dma_buf++ = util_format_get_nblocksy(psrc->format, box->height);
+   /* 整面搬运时把 width 提升到 stride：源与目标 stride 相同，多出来的是
+    * 同一段行尾填充，搬过去无害；这样 KMD 的 cursor->contiguous 成立，
+    * 整块合并成一条 LLI，省掉每行一次的链跳转（800x600 实测 600 条 LLI
+    * 对应约 780 us 的固定开销）。box 不是整面时仍按实际宽度，避免多读。 */
+   {
+      unsigned cur_w = util_format_get_stride(psrc->format, box->width);
+      unsigned src_stride = src->level_infos[level].stride;
+      unsigned dst_stride = dst->level_infos[level].stride;
+      /* 源和目标 stride 相同 => 行尾填充属于同一段，按 stride 整块搬安全。 */
+      bool full = (box->x == 0 && box->width == psrc->width0 &&
+                   box->y == 0 && box->height == psrc->height0 &&
+                   src_stride == dst_stride && src_stride > cur_w);
+
+      *dma_buf++ = full ? src_stride : cur_w;
+      *dma_buf++ = util_format_get_nblocksy(psrc->format, box->height);
+   }
 
    dma->offset = 10 * sizeof(uint64_t);
    ctx->ws->cmdbuf_commit(ctx->ws, ctx->dma, -1, NULL);
