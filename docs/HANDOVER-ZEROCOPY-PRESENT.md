@@ -2836,3 +2836,40 @@ GLX pbuffer 永远是 X 侧 pixmap（`handle=1`、`modifier=LINEAR` 导入），
 **保持 overlay 默认关闭**（`OverlayEnable` 缺省 FALSE）是正确的：窗口态它慢 11×，全屏态又被 §11.31 的全屏强制 flip 规则接管。overlay 只在"窗口态 + 客户端愿意接受低帧率 + 想要零拷贝省电"时才值得开，而这与当前目标（吞吐）相反。
 
 剩余可动的方向只有一条：**让拷贝本身更快**——已经是 blit 引擎 18.4 GB/s（`glBlitFramebuffer` 探针 17.3 GB/s），要继续就得让扫描器能吃平铺缓冲（KMD 改 modifier，风险最高，§11.37 已排除）。
+
+### 11.39 整面回读：BLT/DMA 流水线化尝试（2026-11-20，负结果）
+
+§11.35 已把整面回读压到 800×600 1456 µs、1080p 3974 µs，成本构成是
+BLT(tiled→linear VRAM) + DMA(VRAM→GTT) + CPU 读 GTT 三段串行。BLT 跑 2D 引擎
+（engine 0）、DMA 跑 engine 4，是两个独立硬件队列，理论上可以重叠，于是试了两种做法。
+
+**11.39.1 让 DMA 用 in_fence 依赖 BLT 的 out_fence**
+
+`mwv207_dma()` 增加 `int in_fence_fd` 参数，透传给
+`ctx->ws->cmdbuf_commit(ctx->ws, ctx->dma, in_fence_fd, NULL)`（`mwv207_drm_cs.c:402`
+本来就有这个能力，只是回读路径一直传 -1）；`transfer_map` 里先
+`mwv207_submit(ctx, &blt_fence_fd, true)` 把 BLT 连 fence 一起提交，再把 fence 交给 DMA。
+
+结果（各 5 次取最小）：800×600 **1363 vs 1359 µs**、1080p **3865 vs 3890 µs**
+（`MWV207_READBACK_PIPE=1` vs `=0`）—— **在噪声内没有差别**。
+
+原因：DMA 读的正是 BLT 刚写的那块内存，两者在数据上必须串行。fence 只能省掉一次
+「提交 → 用户态等待 → 再提交」的往返，而这次往返本来就只有几十微秒。
+
+**11.39.2 分条带（BLT(k+1) 与 DMA(k) 并发）**
+
+把整面切成 N 条，每条单独 BLT + 单独 DMA，条带 k 的 DMA 与条带 k+1 的 BLT 并发。
+
+结果：800×600 `MWV207_READBACK_STRIPES=1/2/4/8` → **1520 / 12543 / 13977 / 10714 µs**。
+条带化后慢了 **8–9 倍**。原因是每次 `mwv207_submit()` 都是一次
+`DRM_IOCTL_MWV207_SUBMIT` ioctl + 内核 job 排队，N 条就是 2N 次提交，开销远超并行收益。
+
+**结论**：这两条路都已回退（`git checkout --` 还原 `mwv207_resource.c` /
+`mwv207_cmd.c` / `mwv207_cmd.h`）。整面回读的 1.2–1.7× 差距**没有 UMD 侧的便宜修法**，
+要突破只能改 KMD uapi 让引擎直接写 CPU 可见内存（`DRM_IOCTL_MWV207_GEM_CREATE`
+当前没有缓存属性 flag，见 §11.34.7），属于接口改动，暂不做。
+
+**当前基线**（机器空闲时，`~/bench/bigread`）：800×600 整面 1349–1506 µs、
+1080p 3890–3997 µs；1px 3.4–4.1 µs。正确性 `cmp` 三例 0 差异、`dmacheck` 20 帧全对、
+`bigbox` bad=0、`tiledump` maxdiff=0。
+
