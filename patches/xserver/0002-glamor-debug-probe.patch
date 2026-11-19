@@ -1,8 +1,16 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] glamor: mwv207 diagnostic probe (dev only)
+
+Runtime toggles via /tmp flags:
+  /tmp/mwv207-xg-dbg    -> log blit vs shader copy counts every 50 copies
+  /tmp/mwv207-xg-noblit -> force the shader (draw) path for A/B testing
+
+---
 --- a/glamor/glamor_copy.c
 +++ b/glamor/glamor_copy.c
-@@ -354,6 +354,33 @@
-  * Each box becomes one blit; the clip is already applied by the caller.
-  * Define GLAMOR_NO_BLIT=1 in the environment to disable it (A/B testing).
+@@ -282,6 +282,32 @@
+  * Implements CopyArea from the GPU to the CPU using glReadPixels from the
+  * source FBO.
   */
 +/* --- mwv207 diagnostic (dev only): runtime toggles via /tmp flags --- */
 +#include <unistd.h>
@@ -30,39 +38,33 @@
 +    return mwv207_xg_flag("/tmp/mwv207-xg-noblit");
 +}
 +/* --- end mwv207 diagnostic --- */
-+
- static Bool
- glamor_copy_fbo_fbo_blit(DrawablePtr src,
-                          DrawablePtr dst,
-@@ -377,7 +404,7 @@
-     int src_off_x, src_off_y, dst_off_x, dst_off_y;
-     int i;
  
--    if (!glamor_priv->has_fbo_blit || getenv("GLAMOR_NO_BLIT"))
-+    if (!glamor_priv->has_fbo_blit || getenv("GLAMOR_NO_BLIT") || mwv207_xg_noblit())
+ static Bool
+ glamor_copy_fbo_cpu(DrawablePtr src,
+@@ -727,7 +753,7 @@
+      * masks, no ROPs, no reversed or upside down operations and no
+      * overlapping copies within the same pixmap.
+      */
+-    if (!glamor_priv->has_fbo_blit)
++    if (!glamor_priv->has_fbo_blit || mwv207_xg_noblit())
          return FALSE;
  
-     if (nbox <= 0 || nbox > 64 || reverse || upsidedown || bitplane != 0)
-@@ -809,8 +836,21 @@
-                 return glamor_copy_fbo_fbo_temp(src, dst, gc, box, nbox, dx, dy,
+     if (bitplane != 0)
+@@ -864,9 +890,17 @@
                                                  reverse, upsidedown, bitplane, closure);
-             if (glamor_copy_fbo_fbo_blit(src, dst, gc, box, nbox, dx, dy,
--                                         reverse, upsidedown, bitplane))
-+                                         reverse, upsidedown, bitplane)) {
+             else if (glamor_copy_fbo_fbo_blit(src, dst, gc, box, nbox, dx, dy,
+                                               reverse, upsidedown, bitplane, closure)) {
 +                mwv207_xg_note(1, nbox, src_pixmap->drawable.width,
 +                               src_pixmap->drawable.height,
 +                               dst_pixmap->drawable.width,
 +                               dst_pixmap->drawable.height);
                  return TRUE;
-+            }
-+            if (mwv207_xg_flag("/tmp/mwv207-xg-dbg") &&
-+                ((mwv207_xg_blit_n + mwv207_xg_shader_n) % 50) == 0)
-+                ErrorF("MWV207DBG: blit refused for %dx%d -> %dx%d nbox=%d\n",
-+                       src_pixmap->drawable.width, src_pixmap->drawable.height,
-+                       dst_pixmap->drawable.width, dst_pixmap->drawable.height, nbox);
-+            mwv207_xg_note(0, nbox, src_pixmap->drawable.width,
-+                           src_pixmap->drawable.height,
-+                           dst_pixmap->drawable.width, dst_pixmap->drawable.height);
-             return glamor_copy_fbo_fbo_draw(src, dst, gc, box, nbox, dx, dy,
-                                             reverse, upsidedown, bitplane, closure);
-         }
+             }
+             else {
++                mwv207_xg_note(0, nbox, src_pixmap->drawable.width,
++                               src_pixmap->drawable.height,
++                               dst_pixmap->drawable.width,
++                               dst_pixmap->drawable.height);
+                 return glamor_copy_fbo_fbo_draw(src, dst, gc, box, nbox, dx, dy,
+                                                 reverse, upsidedown, bitplane, closure);
+             }
