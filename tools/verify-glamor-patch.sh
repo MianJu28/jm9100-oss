@@ -23,7 +23,10 @@ echo "== glamor blit 快路径补丁 验证 =="
 echo "  DISPLAY=$DISPLAY"
 
 # 1) 文件里有没有补丁标记
-if [ -f "$MOD" ] && strings "$MOD" 2>/dev/null | grep -q 'GLAMOR_NO_BLIT'; then
+# 注意：不能用 strings | grep -q —— grep -q 命中即退出，strings 收 SIGPIPE，
+# 在 set -o pipefail 下整条管道返回 141，判定会假失败。用 grep -c 读完输入。
+blit_mark=$(strings "$MOD" 2>/dev/null | grep -c 'GLAMOR_NO_BLIT' || true)
+if [ -f "$MOD" ] && [ "${blit_mark:-0}" -gt 0 ]; then
     echo "  [OK] $MOD 含 GLAMOR_NO_BLIT (md5 $(md5sum "$MOD" | cut -c1-12))"
 else
     echo "  [FAIL] $MOD 不含补丁标记 —— 补丁丢失或未安装"
