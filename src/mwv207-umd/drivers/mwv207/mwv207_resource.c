@@ -31,6 +31,8 @@
 #include "util/u_memory.h"
 #include "util/u_transfer.h"
 #include "util/format/u_format.h"
+#include "util/os_time.h"
+#include "util/u_debug.h"
 #include "drm-uapi/drm_fourcc.h"
 
 #include "mwv207_cmd.h"
@@ -336,7 +338,12 @@ resource_create(struct pipe_screen *pscreen,
    if (res->base.bind & PIPE_BIND_SHARED)
       flag = MWV207_FLAG_2D_ACCESS;
 
-   if (res->base.usage & PIPE_USAGE_STAGING)
+   /* DRV_PRIV<<3: 回读暂存请求放在 VRAM。BLT 引擎 tiled->linear 写 VRAM 约
+    * 12 GB/s, 写 GTT(系统内存) 只有 ~27 MB/s 量级(小 box 甚至固定 1.5 ms 级),
+    * 所以回读暂存必须先落 VRAM, 再由 DMA 引擎搬到 GTT 给 CPU 读。 */
+   if (res->base.flags & (PIPE_RESOURCE_FLAG_DRV_PRIV<<3))
+      domain = MWV207_DOMAIN_VRAM;
+   else if (res->base.usage & PIPE_USAGE_STAGING)
       domain = MWV207_DOMAIN_GTT;
 
    /* 顶点/索引/常量等 buffer 放在 VRAM 时, CPU 侧走 write-combined 映射:
@@ -672,6 +679,15 @@ mwv207_transfer_map(struct pipe_context *pctx,
          struct pipe_resource templ = *pres;
          templ.usage |= PIPE_USAGE_STAGING;
          templ.bind |= PIPE_BIND_LINEAR;
+         static int readback_vram = -1;
+         if (readback_vram < 0)
+            readback_vram = debug_get_bool_option("MWV207_READBACK_VRAM", true);
+         /* 写路径(上传暂存)必须留在 GTT: CPU 侧写 GTT 是 cached 的 11.7 GB/s,
+          * 写 VRAM 只有 2 GB/s。只有读回需要 VRAM 暂存。 */
+         const bool vram_staging = readback_vram &&
+            (usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_WRITE);
+         if (vram_staging)
+            templ.flags |= (PIPE_RESOURCE_FLAG_DRV_PRIV<<3);
          /* 复用上一轮 retire 环里尺寸相同的 staging: 每次重新 create 会让
           * 内核为整张纹理大小重新分配/填充页, 实测 2048x2048 纹理每次上传
           * 固定花 13-20 ms。复用前先等它上一次 blit 读完。 */
@@ -685,7 +701,8 @@ mwv207_transfer_map(struct pipe_context *pctx,
 
                if (!cur || cur->width0 != templ.width0 || cur->height0 != templ.height0 ||
                    cur->depth0 != templ.depth0 || cur->array_size != templ.array_size ||
-                   cur->last_level != templ.last_level || cur->format != templ.format)
+                   cur->last_level != templ.last_level || cur->format != templ.format ||
+                   (vram_staging && cur->flags != templ.flags))
                   continue;
                ctx->retired_staging[i] = NULL;
                /* 注意 winsys 的 bo_wait 返回 bool: true 表示已完成 */
@@ -700,8 +717,18 @@ mwv207_transfer_map(struct pipe_context *pctx,
                break;
             }
          }
+         static int readback_debug = -1;
+         if (readback_debug < 0)
+            readback_debug = debug_get_bool_option("MWV207_READBACK_DEBUG", false);
+         int64_t rd_t0 = readback_debug ? os_time_get_nano() : 0;
+
          trans->staging_res = cached ? cached :
             pctx->screen->resource_create(pctx->screen, &templ);
+         if (!trans->staging_res && vram_staging) {
+            /* VRAM 分配失败时退回 GTT 暂存, 保证回读仍然可用(会慢一些)。 */
+            templ.flags &= ~(PIPE_RESOURCE_FLAG_DRV_PRIV<<3);
+            trans->staging_res = pctx->screen->resource_create(pctx->screen, &templ);
+         }
 
          if (!trans->staging_res)
             return NULL;
@@ -709,8 +736,15 @@ mwv207_transfer_map(struct pipe_context *pctx,
          struct mwv207_resource *staging_res = mwv207_resource(trans->staging_res);
 
          if (usage & PIPE_MAP_READ) {
+            int64_t rd_t1 = readback_debug ? os_time_get_nano() : 0;
             mwv207_blit_resource_box(pctx, &staging_res->base, pres, level, box);
+            int64_t rd_t2 = readback_debug ? os_time_get_nano() : 0;
             mwv207_wait_resource(pctx, &staging_res->base);
+            if (readback_debug)
+               _debug_printf("mwv207 readback: box=%ux%u vram=%d create=%.1fus blit=%.1fus wait=%.1fus\n",
+                             box->width, box->height, (int)vram_staging,
+                             (rd_t1 - rd_t0) / 1000.0, (rd_t2 - rd_t1) / 1000.0,
+                             (os_time_get_nano() - rd_t2) / 1000.0);
          }
 
          trans->base.stride = staging_res->level_infos[level].stride;
@@ -739,8 +773,16 @@ mwv207_transfer_map(struct pipe_context *pctx,
                box->z * trans->base.layer_stride;
       }
 
-      if ((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_WRITE) &&
-          (box->width * box->height >= 1024)) {
+      /* 小块直接映射 VRAM 暂存读(CPU 读 WC 约 0.18 GB/s), 大块走 DMA 到 GTT
+       * (CPU 读 cached 约 13 GB/s, DMA 约 2.5 GB/s)。实测 100x100 直读 0.56 ms,
+       * 走 DMA 1.28 ms; 800x600 整面直读 10.8 ms, 走 DMA 1.84 ms。
+       * 交叉点约 64 KB。 */
+      const unsigned box_bytes = util_format_get_stride(res->base.format, box->width) * box->height;
+      static int readback_nodma = -1;
+      if (readback_nodma < 0)
+         readback_nodma = debug_get_bool_option("MWV207_READBACK_NODMA", false);
+      if (!readback_nodma && (usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_WRITE) &&
+          box_bytes >= (64u << 10)) {
          struct pipe_resource templ = *pres;
          templ.usage |= PIPE_USAGE_STAGING;
          templ.bind |= PIPE_BIND_LINEAR;
