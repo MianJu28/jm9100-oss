@@ -34,6 +34,31 @@
 #include "mwv207_blit.h"
 #include "mwv207_query.h"   /* mwv207_check_render_cond() — FIX(jm9100-oss) */
 
+/* jm9100-oss: 实验开关 —— 提交 blit 后不等 GPU 完成。
+ * X server 走拷贝路径时，Present 的 copy blit 末尾 mwv207_submit(...,true)
+ * 会同步等 GPU（800x600 约 0.24 ms），使客户端渲染与服务器拷贝完全串行。
+ * 默认关；/etc/mwv207-oss/blit-async 存在（或 MWV207_BLIT_ASYNC=1）时打开，
+ * 每秒最多重读一次，可在不重启 X 的情况下切换。
+ */
+#include <unistd.h>
+#include "util/u_debug.h"
+#include "util/os_time.h"
+
+static bool
+mwv207_blit_async(void)
+{
+   static int cached = -1;
+   static int64_t last;
+   int64_t now = os_time_get_nano();
+
+   if (cached < 0 || now - last > 1000000000) {
+      cached = debug_get_bool_option("MWV207_BLIT_ASYNC", false) ||
+               access("/etc/mwv207-oss/blit-async", F_OK) == 0;
+      last = now;
+   }
+   return cached != 0;
+}
+
 static bool
 mwv207_can_blit(const struct pipe_blit_info *info)
 {
@@ -906,7 +931,19 @@ mwv207_blit_image(struct mwv207_context *ctx, const struct pipe_blit_info *info)
       blit_info.dst_info.first_layer++;
    }
 
-   mwv207_submit(ctx, NULL, true);
+   {
+      static uint64_t blit_ns, blit_n;
+      bool async = mwv207_blit_async();
+      int64_t t0 = os_time_get_nano();
+
+      mwv207_submit(ctx, NULL, !async);
+      blit_ns += (uint64_t)(os_time_get_nano() - t0);
+      blit_n++;
+      if ((blit_n & 511) == 0 && access("/etc/mwv207-oss/blit-stats", F_OK) == 0)
+         _debug_printf("mwv207 blit: %s submit avg %.1f us (n=%llu)\n",
+                       async ? "async" : "sync",
+                       blit_ns / 1000.0 / blit_n, (unsigned long long)blit_n);
+   }
 
    return true;
 }

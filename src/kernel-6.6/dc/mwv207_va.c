@@ -43,6 +43,15 @@
 		: ((plane)->type == DRM_PLANE_TYPE_CURSOR           \
 		   ? container_of(plane, struct mwv207_va, cursor)  \
 		   : container_of(plane, struct mwv207_va, overlay)))
+/* WIN0 的一组目标寄存器值（见 mwv207_win0_apply 的映射）。 */
+struct mwv207_win0_state {
+	bool enable;
+	u32  addr;	/* 缓冲地址 >> 6 */
+	u32  pitch;
+	u32  w, h;
+	u32  x, y;
+};
+
 struct mwv207_va {
 	struct drm_crtc   crtc;
 	struct drm_plane  primary;
@@ -50,6 +59,11 @@ struct mwv207_va {
 	/* WIN0 硬件窗口（厂商同一套寄存器用于 "大于 64x64 的光标"）：
 	 * 可显示任意线性缓冲、任意位置、支持逐像素 alpha，用作 overlay 平面。 */
 	struct drm_plane  overlay;
+	/* 挂起的 WIN0 目标状态：commit_tail 里只记录，vblank 中断里才落寄存器，
+	 * 避免在扫描中途切缓冲（横向撕裂）。 */
+	spinlock_t	  win0_lock;
+	struct mwv207_win0_state win0_pending;
+	bool		  win0_pending_valid;
 	void __iomem   *mmio;
 	struct mwv207_device *jdev;
 	struct drm_pending_vblank_event *event;
@@ -284,8 +298,76 @@ static void mwv207_win0_write(struct mwv207_va *va, u32 reg, u32 value)
 	jdev_write(va->jdev, MWV207_WIN_BASE(va->idx) + reg, value);
 }
 
-static void mwv207_overlay_disable_win0(struct mwv207_va *va)
+/* 把一份目标状态落进 WIN0 寄存器。
+ *
+ * 这套寄存器没有影子寄存器：写进去立即生效。所以在扫描过程中写会让画面被
+ * 拼成"上一帧的上半 + 这一帧的下半"（横向撕裂/闪烁）。调用点必须保证屏幕
+ * 此刻不在扫描（CRTC 关闭、modeset 刚起时序）或者正处于 vblank 中断里。
+ */
+static void mwv207_win0_apply(struct mwv207_va *va,
+		const struct mwv207_win0_state *st)
 {
+	if (!st->enable) {
+		mwv207_win0_write(va, 0x02C, 0);
+		return;
+	}
+
+	mwv207_win0_write(va, 0x0EC, 0);
+	mwv207_win0_write(va, 0x050, st->addr);
+	mwv207_win0_write(va, 0x068, (st->pitch << 16) | st->pitch);
+	mwv207_win0_write(va, 0x028, 8);
+	mwv207_win0_write(va, 0x03C, 0);
+	mwv207_win0_write(va, 0x014, 0xFF);
+	mwv207_win0_write(va, 0x09C, 1);
+	mwv207_win0_write(va, 0x0E0, 0);
+	mwv207_win0_write(va, 0x0E4, (st->w - 1) | ((st->h - 1) << 16));
+	mwv207_win0_write(va, 0x00C, ((st->w - 1) | 0x3) | ((st->h - 1) << 16));
+	mwv207_win0_write(va, 0x054, 1);
+	mwv207_win0_write(va, 0x064, 1);
+	mwv207_win0_write(va, 0x084, 2);
+	mwv207_win0_write(va, 0x010,
+			(st->x & 0xFFFF) | ((st->y & 0xFFFF) << 16));
+	mwv207_win0_write(va, 0x02C, 1u << va->idx);
+}
+
+/* 记录一份待落盘状态；较新的会覆盖较旧的（只保留最新一帧，不排队）。 */
+static void mwv207_win0_defer(struct mwv207_va *va,
+		const struct mwv207_win0_state *st)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&va->win0_lock, flags);
+	va->win0_pending = *st;
+	va->win0_pending_valid = true;
+	spin_unlock_irqrestore(&va->win0_lock, flags);
+}
+
+/* 若有挂起状态，立即落进寄存器。vblank 中断里每帧调用一次。 */
+static void mwv207_win0_flush(struct mwv207_va *va)
+{
+	struct mwv207_win0_state st;
+	unsigned long flags;
+	bool valid;
+
+	spin_lock_irqsave(&va->win0_lock, flags);
+	valid = va->win0_pending_valid;
+	st = va->win0_pending;
+	va->win0_pending_valid = false;
+	spin_unlock_irqrestore(&va->win0_lock, flags);
+
+	if (valid)
+		mwv207_win0_apply(va, &st);
+}
+
+/* CRTC 要关掉了：丢掉挂起状态并确保窗口关闭，别把旧缓冲的地址留在硬件里。 */
+static void mwv207_win0_reset(struct mwv207_va *va)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&va->win0_lock, flags);
+	va->win0_pending_valid = false;
+	spin_unlock_irqrestore(&va->win0_lock, flags);
+
 	mwv207_win0_write(va, 0x02C, 0);
 }
 
@@ -293,6 +375,7 @@ static void mwv207_overlay_atomic_update(struct drm_plane *plane,
 		struct drm_atomic_state *old_state)
 {
 	struct mwv207_va *va = plane_to_va(plane);
+	struct mwv207_win0_state st = { .enable = true };
 	struct drm_framebuffer *fb;
 	u32 w, h, pitch;
 	u64 fbaddr;
@@ -309,31 +392,44 @@ static void mwv207_overlay_atomic_update(struct drm_plane *plane,
 	if (!w || !h || (pitch & 0x3F))
 		return;
 
-	mwv207_win0_write(va, 0x0EC, 0);
-	mwv207_win0_write(va, 0x050, (u32)(fbaddr >> 6));
-	mwv207_win0_write(va, 0x068, (pitch << 16) | pitch);
-	mwv207_win0_write(va, 0x028, 8);
-	mwv207_win0_write(va, 0x03C, 0);
-	mwv207_win0_write(va, 0x014, 0xFF);
-	mwv207_win0_write(va, 0x09C, 1);
-	mwv207_win0_write(va, 0x0E0, 0);
-	mwv207_win0_write(va, 0x0E4, (w - 1) | ((h - 1) << 16));
-	mwv207_win0_write(va, 0x00C, ((w - 1) | 0x3) | ((h - 1) << 16));
-	mwv207_win0_write(va, 0x054, 1);
-	mwv207_win0_write(va, 0x064, 1);
-	mwv207_win0_write(va, 0x084, 2);
-	mwv207_win0_write(va, 0x010,
-			((u32)plane->state->crtc_x & 0xFFFF) |
-			(((u32)plane->state->crtc_y & 0xFFFF) << 16));
-	mwv207_win0_write(va, 0x02C, 1u << va->idx);
+	st.addr = (u32)(fbaddr >> 6);
+	st.pitch = pitch;
+	st.w = w;
+	st.h = h;
+	st.x = (u32)plane->state->crtc_x & 0xFFFF;
+	st.y = (u32)plane->state->crtc_y & 0xFFFF;
+
+	/*
+	 * WIN0 直写立即生效，所以不能在这里就写：commit_tail 跑在任何扫描行上，
+	 * 写下去就会当场换缓冲 ⇒ 横向撕裂。只记下目标状态，交给该 CRTC 的
+	 * vblank 中断（mwv207_va_handle_vblank → mwv207_win0_flush）落盘。
+	 * CRTC 还没在扫描时（modeset 之前/关闭）直接写，没有撕裂风险。
+	 */
+	if (plane->state->crtc->state->active)
+		mwv207_win0_defer(va, &st);
+	else
+		mwv207_win0_apply(va, &st);
 }
 
 static void mwv207_overlay_atomic_disable(struct drm_plane *plane,
 		struct drm_atomic_state *old_state)
 {
 	struct mwv207_va *va = plane_to_va(plane);
+	struct drm_plane_state *old_plane_state;
+	struct drm_crtc_state *old_crtc_state;
+	struct mwv207_win0_state st = { .enable = false };
 
-	mwv207_overlay_disable_win0(va);
+	old_plane_state = drm_atomic_get_old_plane_state(old_state, plane);
+	old_crtc_state = old_plane_state && old_plane_state->crtc ?
+		drm_atomic_get_old_crtc_state(old_state, old_plane_state->crtc) : NULL;
+
+	/* 关窗口同样要等 vblank：中途关掉会露出下面的主平面旧帧。
+	 * CRTC 本身也在这笔提交里关掉（old enable == false）时没有扫描，
+	 * 直接写即可；此时 mwv207_crtc_atomic_disable 也已经把窗口关掉了。 */
+	if (old_crtc_state && old_crtc_state->enable)
+		mwv207_win0_defer(va, &st);
+	else
+		mwv207_win0_apply(va, &st);
 }
 
 static const struct drm_plane_helper_funcs mwv207_overlay_helper_funcs = {
@@ -691,12 +787,17 @@ static void mwv207_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	mwv207_va_config_timing(va);
 	drm_crtc_vblank_on(crtc);
+	/* 同一笔提交里的 WIN0 目标状态此刻落盘：时序刚开始，还没在扫描。 */
+	mwv207_win0_flush(va);
 }
 
 static void mwv207_crtc_atomic_disable(struct drm_crtc *crtc,
 		       struct drm_atomic_state *old_crtc_state)
 {
 	struct mwv207_va *va = crtc_to_va(crtc);
+
+	/* CRTC 关掉之前把 WIN0 关干净，别留旧缓冲地址。 */
+	mwv207_win0_reset(va);
 
 	drm_crtc_vblank_off(crtc);
 
@@ -809,6 +910,8 @@ irqreturn_t mwv207_va_handle_vblank(int irq, void *data)
 	fired = (fired >> 12) & 0xf;
 	drm_for_each_crtc(crtc, &jdev->base) {
 		if (fired & (1 << drm_crtc_index(crtc))) {
+			/* 与 vblank 严格对齐地更新 WIN0，避免扫描中途切缓冲。 */
+			mwv207_win0_flush(crtc_to_va(crtc));
 			drm_crtc_handle_vblank(crtc);
 			mwv207_crtc_finish_vblank(crtc);
 		}
@@ -830,6 +933,7 @@ static int mwv207_va_init_single(struct mwv207_device *jdev, int idx)
 	va->mmio = jdev->mmio + MWV207_VA_BASE(idx);
 	va->jdev = jdev;
 	va->idx = idx;
+	spin_lock_init(&va->win0_lock);
 
 	ret = drm_universal_plane_init(&jdev->base, &va->primary, 1 << idx,
 			&mwv207_plane_funcs,
@@ -858,7 +962,7 @@ static int mwv207_va_init_single(struct mwv207_device *jdev, int idx)
 		if (ret)
 			return ret;
 		drm_plane_helper_add(&va->overlay, &mwv207_overlay_helper_funcs);
-		mwv207_overlay_disable_win0(va);
+		mwv207_win0_reset(va);
 	}
 
 	ret = drm_crtc_init_with_planes(&jdev->base, &va->crtc,

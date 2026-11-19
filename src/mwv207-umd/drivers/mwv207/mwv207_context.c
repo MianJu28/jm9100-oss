@@ -30,6 +30,24 @@
 #include "util/u_upload_mgr.h"
 #include "util/hash_table.h"
 #include "util/u_transfer.h"
+#include "util/u_debug.h"
+#include "util/os_time.h"
+#include <unistd.h>
+
+/* jm9100-oss: /etc/mwv207-oss/blit-stats 存在时统计每次 flush 的耗时（每秒重读一次） */
+static bool
+mwv207_stats_file(const char *path)
+{
+   static int64_t last;
+   static int cached = -1;
+   int64_t now = os_time_get_nano();
+
+   if (cached < 0 || now - last > 1000000000) {
+      cached = access(path, F_OK) == 0;
+      last = now;
+   }
+   return cached != 0;
+}
 #include "util/format/u_format.h"
 #include "indices/u_primconvert.h"
 
@@ -64,6 +82,19 @@ mwv207_context_helper_init(struct mwv207_context *ctx)
    return false;
 }
 
+/* overlay 零拷贝的扫描竞争问题见 mwv207_flush() 里的说明。默认关，因为
+ * 它会阻塞客户端到 GPU 真正画完；打开后画面顺序与 copy 路径一致。 */
+static bool
+mwv207_swap_sync_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("MWV207_SWAP_SYNC", false) ? 1 : 0;
+
+   return enabled == 1;
+}
+
 static void
 mwv207_flush(struct pipe_context *pctx,
              struct pipe_fence_handle **pfence,
@@ -71,12 +102,48 @@ mwv207_flush(struct pipe_context *pctx,
 {
    struct mwv207_context *ctx = mwv207_context(pctx);
    int out_fence_fd = -1;
+   int64_t st_t0 = os_time_get_nano();
 
    for (int i = 0; i < ctx->fb_state.nr_cbufs; i++)
       if (ctx->fb_state.cbufs[i])
          pctx->flush_resource(pctx, ctx->fb_state.cbufs[i]->texture);
 
    mwv207_submit(ctx, pfence ? &out_fence_fd : NULL, true);
+
+   /* FIX(jm9100-oss): 显示控制器(WIN0/overlay)直接扫描客户端缓冲，与 GPU
+    * 渲染之间没有任何同步原语：GPU 还在自下而上光栅化时，扫描已经从上往下
+    * 读，于是画面上半是上一帧、下半是这一帧（横向撕裂、未画完的黑带）。
+    * copy 路径没事，因为服务器的 blit 和客户端绘制在同一条 GPU 队列里，
+    * 天然一前一后。这里在 glXSwapBuffers 的提交点之后等附件真正画完，
+    * 把顺序补回来。env MWV207_SWAP_SYNC=1 打开（默认关）。 */
+   if (mwv207_swap_sync_enabled()) {
+      uint64_t t0 = os_time_get_nano();
+
+      for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
+         struct pipe_surface *surf = ctx->fb_state.cbufs[i];
+         struct mwv207_resource *res, *scanout;
+
+         if (!surf)
+            continue;
+
+         res = mwv207_resource(surf->texture);
+         if (!res)
+            continue;
+
+         /* 显示端读的是线性影子（resource_get_handle 导出的是它），渲染写
+          * 的是平铺本体；中间那一趟 GPU 反平铺同样可能还在跑，两边都要等。 */
+         scanout = res->linear ? mwv207_resource(res->linear) : res;
+         if (scanout && scanout->bo)
+            ctx->ws->bo_wait(ctx->ws, scanout->bo, UINT64_MAX);
+         if (res->bo && res != scanout)
+            ctx->ws->bo_wait(ctx->ws, res->bo, UINT64_MAX);
+      }
+
+      if (debug_get_bool_option("MWV207_SWAP_SYNC_DEBUG", false))
+         _debug_printf("mwv207 swap sync: waited %lu us for %u cbuf(s)\n",
+                       (unsigned long)(os_time_get_nano() - t0),
+                       ctx->fb_state.nr_cbufs);
+   }
 
    for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
       struct mwv207_surface *surface;
@@ -101,6 +168,17 @@ mwv207_flush(struct pipe_context *pctx,
          *pfence = NULL;
       else
          *pfence = ctx->ws->fence_create(ctx->ws, out_fence_fd);
+   }
+
+   if (mwv207_stats_file("/etc/mwv207-oss/blit-stats")) {
+      static uint64_t total_ns, count;
+
+      total_ns += (uint64_t)(os_time_get_nano() - st_t0);
+      count++;
+      if ((count & 255) == 0)
+         _debug_printf("mwv207 flush: avg %.1f us over %llu flushes (cbufs=%u)\n",
+                       total_ns / 1000.0 / count, (unsigned long long)count,
+                       ctx->fb_state.nr_cbufs);
    }
 }
 

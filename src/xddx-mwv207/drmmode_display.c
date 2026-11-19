@@ -32,6 +32,7 @@
 #endif
 
 #include <errno.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -611,15 +612,23 @@ drmmode_overlay_plane_set(xf86CrtcPtr crtc, PixmapPtr pixmap,
     drmModeAtomicFree(req);
 
     if (ret != 0 && errno == EBUSY) {
-        /* The CRTC commit slot is still owned by the previous update.  This is
-         * normal back pressure right after a window is destroyed, not a hard
-         * error, so it is reported at INFO level and ignored by the caller's
-         * failure counter (see present.c).
+        /* The CRTC commit slot is still owned by the previous update: ordinary
+         * back pressure, ignored by the caller's failure counter (present.c).
+         * A fast client can hit this once per vblank, so the report is rate
+         * limited to one line per second instead of flooding the log at 100 Hz.
          */
-        xf86DrvMsg(drmmode->scrn->scrnIndex, X_INFO,
-                   "overlay: plane %u is still busy with the previous commit, "
-                   "retrying on the next frame\n",
-                   drmmode_crtc->overlay_plane_id);
+        static unsigned busy_count;
+        static time_t busy_last;
+
+        busy_count++;
+        if (time(NULL) != busy_last) {
+            busy_last = time(NULL);
+            xf86DrvMsg(drmmode->scrn->scrnIndex, X_INFO,
+                       "overlay: plane %u commit slot busy, %u updates deferred "
+                       "in the last second\n",
+                       drmmode_crtc->overlay_plane_id, busy_count);
+            busy_count = 0;
+        }
         drmModeRmFB(drmmode->fd, fb_id);
     } else if (ret != 0) {
         xf86DrvMsg(drmmode->scrn->scrnIndex, X_ERROR,

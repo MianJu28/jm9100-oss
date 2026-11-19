@@ -452,6 +452,17 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
         return FALSE;
     }
 
+    /* 覆盖整个 CRTC 的窗口交给主平面 page flip：flip 由内核在 vblank 边界切换，
+     * 绝不会出现 WIN0 实时换 buffer 那种中途切割；overlay 只留给无法 flip 的
+     * 小窗口。这样 fullscreen 场景（jellyfish/desktop 的闪与暗带）回到 flip 路径。
+     */
+    if (window->drawable.x == xf86_crtc->x && window->drawable.y == xf86_crtc->y &&
+        window->drawable.width == xf86_crtc->mode.HDisplay &&
+        window->drawable.height == xf86_crtc->mode.VDisplay) {
+        OVERLAY_REASON(16, "window covers the whole CRTC; primary page flip is used instead");
+        return FALSE;
+    }
+
     /* Negative CRTC coordinates cannot be expressed in the WIN0 position
      * register, and the plane must stay inside the CRTC.
      */
@@ -524,6 +535,40 @@ mwx_present_check_overlay(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
 }
 
 /*
+ * Report a completed overlay present at the next vblank, the same way a page
+ * flip would.  If the vblank event cannot be queued we still have to tell
+ * Present that the buffer reached the screen, otherwise the flip_pending slot
+ * would stay occupied forever.
+ */
+static void
+mwx_present_overlay_complete(xf86CrtcPtr xf86_crtc, uint64_t event_id)
+{
+    struct mwx_present_vblank_event *event;
+    uint32_t seq;
+
+    event = calloc(1, sizeof(struct mwx_present_vblank_event));
+    if (!event) {
+        present_event_notify(event_id, 0, 0);
+        return;
+    }
+
+    event->event_id = event_id;
+    seq = mwx_drm_queue_alloc(xf86_crtc, event, mwx_present_vblank_handler,
+                              mwx_present_vblank_abort);
+    if (!seq) {
+        free(event);
+        present_event_notify(event_id, 0, 0);
+        return;
+    }
+
+    /* On failure mwx_queue_vblank drains the queue entry itself, so report
+     * completion right away.
+     */
+    if (!mwx_queue_vblank(xf86_crtc, MS_QUEUE_RELATIVE, 0, NULL, seq))
+        present_event_notify(event_id, 0, 0);
+}
+
+/*
  * Scan 'pixmap' out through the overlay plane of 'crtc' at the window's
  * position.  This replaces the page flip of the primary plane: no buffer is
  * copied and no window pixmap is changed.
@@ -536,8 +581,6 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
     ScrnInfoPtr scrn = xf86ScreenToScrn(screen);
     mwv207Ptr ms = mwv207PTR(scrn);
     xf86CrtcPtr xf86_crtc = crtc->devPrivate;
-    struct mwx_present_vblank_event *event;
-    uint32_t seq;
 
     if (!mwx_present_check_overlay(crtc, window, pixmap, x_off, y_off))
         return FALSE;
@@ -552,8 +595,26 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
          * commit) would permanently disable overlay Present for the whole
          * server generation.
          */
-        if (errno == EBUSY) {
+        int err = errno;
+
+        if (err == EBUSY) {
             ms->overlay_busy++;
+            /* The plane is already scanning a buffer of this very window; this
+             * present only lost the race for the CRTC's single commit slot
+             * (the kernel keeps it busy until the previous flip completes).
+             * Reporting failure here makes the core fall through to its copy
+             * path, whose first step is present_unflip(): the overlay plane is
+             * switched off for the rest of the frame and switched back on by
+             * the next present.  At 100 Hz that mid-scan on/off toggle is the
+             * flicker with black horizontal bands seen on fullscreen clients.
+             * Keep the plane running and report this present as completed at
+             * the next vblank: one commit per vblank is all the hardware can
+             * take, so this buffer is simply not shown.
+             */
+            if (ms->overlay_active && ms->overlay_window == window) {
+                mwx_present_overlay_complete(xf86_crtc, event_id);
+                return TRUE;
+            }
             return FALSE;
         }
         if (++ms->overlay_set_fails >= 3) {
@@ -574,31 +635,7 @@ mwx_present_overlay_flip(RRCrtcPtr crtc, WindowPtr window, PixmapPtr pixmap,
     ms->overlay_window = window;
     ms->overlay_flips++;
 
-    /* Report completion at the next vblank, the same way a page flip would.  If
-     * the vblank event cannot be queued we still have to tell Present that the
-     * buffer reached the screen, otherwise the flip_pending slot would stay
-     * occupied forever.
-     */
-    event = calloc(1, sizeof(struct mwx_present_vblank_event));
-    if (!event) {
-        present_event_notify(event_id, 0, 0);
-        return TRUE;
-    }
-
-    event->event_id = event_id;
-    seq = mwx_drm_queue_alloc(xf86_crtc, event, mwx_present_vblank_handler,
-                             mwx_present_vblank_abort);
-    if (!seq) {
-        free(event);
-        present_event_notify(event_id, 0, 0);
-        return TRUE;
-    }
-
-    /* On failure mwx_queue_vblank drains the queue entry itself, so report
-     * completion right away.
-     */
-    if (!mwx_queue_vblank(xf86_crtc, MS_QUEUE_RELATIVE, 0, NULL, seq))
-        present_event_notify(event_id, 0, 0);
+    mwx_present_overlay_complete(xf86_crtc, event_id);
 
     return TRUE;
 }

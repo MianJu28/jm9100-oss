@@ -1355,7 +1355,10 @@ PreInit(ScrnInfoPtr pScrn, int flags)
      * same binary can be compared against the copy path without rebuilding.
      */
     ms->overlay_enable =
-        xf86ReturnOptValBool(ms->drmmode.Options, OPTION_OVERLAY_ENABLE, TRUE);
+        xf86ReturnOptValBool(ms->drmmode.Options, OPTION_OVERLAY_ENABLE, FALSE);
+    xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+               "overlay: zero-copy Present %s (OverlayEnable option)\n",
+               ms->overlay_enable ? "enabled" : "disabled by default");
 
     /*
      * If the driver can do gamma correction, it should call xf86SetGamma() here.
