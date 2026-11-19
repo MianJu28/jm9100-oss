@@ -82,7 +82,8 @@ main(int argc, char **argv)
                         CopyFromParent, InputOutput, CopyFromParent,
                         CWOverrideRedirect, &swa);
     XStoreName(dpy, win, "overlay-probe");
-    XMapWindow(dpy, win);
+    XMapRaised(dpy, win);
+    XRaiseWindow(dpy, win);
     XSync(dpy, 0);
 
     printf("WID 0x%lx\n", win);
@@ -99,12 +100,14 @@ main(int argc, char **argv)
     /* 预热：让 DDX 先完成 plane 认领与首批 FB 导入。 */
     for (i = 0; i < 100; i++) {
         glClear(GL_COLOR_BUFFER_BIT);
+        XRaiseWindow(dpy, win);
         glXSwapBuffers(dpy, win);
     }
 
     t0 = now_ms();
     for (i = 0; i < n; i++) {
         glClear(GL_COLOR_BUFFER_BIT);
+        XRaiseWindow(dpy, win);
         glXSwapBuffers(dpy, win);
     }
 

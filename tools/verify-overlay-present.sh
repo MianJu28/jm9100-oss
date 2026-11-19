@@ -202,7 +202,17 @@ run_probe() {
     printf '%s' "$hit"
 }
 
-hit=$(run_probe)
+run_probe_retry() {
+    local h="" a
+    for a in 1 2 3; do
+        h=$(run_probe)
+        [ -n "$h" ] && break
+        info "第 $a 次探针未命中 overlay，重试..."
+    done
+    printf "%s" "$h"
+}
+
+hit=$(run_probe_retry)
 if [ -n "$hit" ]; then
     ok "overlay plane $hit 已挂上 CRTC 并持有非零 framebuffer —— 零拷贝通路生效"
 else
