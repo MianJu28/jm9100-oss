@@ -131,12 +131,18 @@ static int mwv207_gem_create(struct mwv207_device *jdev,
 		if (tt_used > (u64)gtt_spill_mb * 1024 * 1024 &&
 		    (preferred_domain & 0x4)) {
 			/* 把 VRAM 加入 placement: placement_from_domain() 按
-			 * VRAM->TT->SYSTEM 顺序填充, TTM 优先落 VRAM。
-			 * 置 bit0(CPU_ACCESS) 把 VRAM lpfn 限到 visible_vram_size,
-			 * 保证落在 BAR2 的 CPU 可见窗口, io_mem_reserve 才允许
-			 * mmap; 超出可见窗口的 BO 由 fault 时的滑动窗口处理。*/
+			 * VRAM->TT->SYSTEM 顺序填充, TTM 优先落 VRAM。*/
 			preferred_domain |= 0x2;
-			flags |= (1 << 0);
+			/* 用户态对 GTT BO 传的 flags 自带 bit0(CPU_ACCESS),
+			 * 它会把 VRAM placement 的 lpfn 限到
+			 * visible_vram_size(BAR2 可见窗口, 本机 255MB); 桌面
+			 * 常驻 BO 已占满该窗口 -> VRAM 分配失败后 TTM 静默
+			 * 回落到 TT, 分流等于没做。改成提交路径
+			 * (mwv207_submit.c:567-569) 的做法: 清 bit0、置 bit2
+			 * (lpfn=4GB 全 VRAM); 需要 CPU 映射时由
+			 * mwv207_bo_fault_reserve_notify() 的滑动窗口处理。*/
+			flags &= ~(1 << 0);
+			flags |= (1 << 2);
 			proactive_vram = true;
 		}
 	}
