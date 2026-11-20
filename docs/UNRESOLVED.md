@@ -1900,7 +1900,17 @@ RESULT: PASS
 
 > **2026-11-20 18:3x 更新（2D waitlink 自环）**：2D 引擎"执行命令流但不写显存"的定位推进到确证根因——diag 实证引擎跑完启动链停在 wait 后越过链尾停机，新作业 fence sync 永不写入、每 2s TDR。对照 vendor 5.10 `mwv207_pipe_2d.c` 源码发现 OSS 的 `pipe_2d_append_wl()`/`pipe_2d_start()` 把 vendor 的 waitlink **自环**（`{wait, nop, link, 自指地址}`）错误"收敛"成全 NOP，导致 `pipe_2d_wtol()` patch 一个引擎早已离开的位置，唤不醒。已恢复自环（提交 `3fdc1b0`），新 KMD `srcversion=0386653AA4F209FF2EF0D44` 已 stage+刷 initrd，待重启后用 `j2dtest` 验证 fill/copy 是否写显存（详见 HANDOVER-ZEROCOPY-PRESENT §11.49）。GTT/VRAM BO 都超时、TOP 寄存器与厂商一致、DDX 无 MMIO 门控写 ⇒ 已排除 BO 域、TOP 配置、DDX 门控三条假设。
 
-### 2D 引擎：已能执行命令流，但 draw op 不产生写（2026-11-16）
+#> **2026-11-20 22:3x 更新**：2D 引擎 **fill 数据通路已打通**（§11.52）。
+> 地址解码公式 `target = (lo<<16) + 0x40*s^2 + 0x400*d`（s=stride/64，d=(desc>>8)&0xff），
+> 实测引擎把 64×64 整块写进我们自己的 VRAM BO。三个寄存器语义被修正：
+> `0x40001054` 是**写掩码**不是地址、`0x40001010`/`0x40001018` 不是基址寄存器。
+> fill 命令布局 = `0x40001008 <fmt> / 0x4000100c <x> / 0x40001014 <y> /
+> 0x40001020 <color> / 0x40001054 0xffffffff / 0x82000054 <0> <addr> <desc> <wh> / 0x81000000`。
+> **copy（0x8200001c）仍未写显存**：7 种操作数布局 + 3 种地址编码全部 fence 完成但 dst 无变化，
+> 下一步按厂商抓包的 6 操作数形态（含 `00890012` 疑似 rop 字）逐字复刻。
+> 判据必须用 BAR2 直读（GEM mmap 读回会被 CPU cache 骗过），且每轮用唯一颜色。
+
+## 2D 引擎：已能执行命令流，但 draw op 不产生写（2026-11-16）
 
 之前记录的"2D 引擎提交成功但硬件不执行"已经推进一大步：**waitlink 链能被引擎真正执行**，
 证据是链里的同步写命令（`0x40000000|sync_reg, sync_val`）会落到 `0x96E004` 等寄存器

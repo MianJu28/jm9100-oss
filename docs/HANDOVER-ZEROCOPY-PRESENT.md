@@ -3733,3 +3733,92 @@ return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 - 待用户重启后验证：`cat /sys/module/mwv207/srcversion`=`FC88973BEE33877D69CB26B`；`~/dev-bin/j2dtest 64 64 11`（vendor_ping）不再超时；mode 0/1/6 fill/copy 目标区出现 `0x00ff00ff`；`/proc/interrupts` 里 `mwv207_2d0` 计数随提交增长。
 - 若 IRQ 触发但仍不写显存，则存在数据通路第二处缺口（私有 MMU/门控），需继续定位。
 - diag 参数仅调试用，生产保持 0。
+
+### 11.52 2D 引擎 fill 数据通路打通 —— 地址解码公式与寄存器语义修正（2026-11-20）
+
+#### 11.52.1 结论
+
+2D 引擎的 fill 命令**已经能把数据真正写进显存**。这是 2D bring-up 自 §11.45 以来一直
+卡住的最后一环：此前引擎能执行命令流、能触发完成中断（§11.51），但目标区始终全 0。
+
+```
+选 d=63 desc=0x43f00 lo=0x4e0 g=0x10000 -> 预测 target=0x4e10000 (BO=0x4e10000)
+fence=1 BO 全填=*** 成功 ***
+```
+
+#### 11.52.2 地址解码公式
+
+```
+target = (lo << 16) + 0x40*s*s + 0x400*d
+```
+
+- `lo`   —— operand1 高 16 位（operand1 = `(stride/16)<<16 | lo`）
+- `s`    —— `stride/64`
+- `d`    —— `(desc >> 8) & 0xff`
+
+验证方式：9 组 stride 扫描（64…768）与 8 组 desc 低 16 位扫描独立拟合出 `0x40*s²` 与
+`0x400*d` 两项，再反向解出 `(lo, d)` 命中我们自己的 VRAM BO 起点，引擎把整块 64×64
+填满预期颜色。
+
+注意 `g = 0x40*s² + 0x400*d` **可以超过 0x10000**，解 lo 时不能对 0x10000 取模，
+必须允许进位（早期版本按取模算，导致预测落点差 0x10000，误判为"公式不对"）。
+
+#### 11.52.3 三个被推翻的寄存器语义
+
+| 寄存器 | 历史假设 | 实测 |
+|---|---|---|
+| `0x40001054` | 目标地址 | **写掩码**（`0xffffffff`）。把地址塞这里永远是 0 |
+| `0x40001010` | surface 基址 | 设任意值（0/0x1000/0x10000/0x1c00/0x400000）落点零影响 |
+| `0x40001018` | 源/目标基址 | 同样零影响 |
+
+fill 的正确布局（与厂商抓包 `~/j2d-captures/sem1/00000-64.bin` 完全一致）：
+
+```
+0x40001008 <fmt>        0x4000100c <x>        0x40001014 <y>
+0x40001020 <color>      0x40001054 0xffffffff
+0x82000054 <0> <addr> <desc> <wh>
+0x81000000
+```
+
+即 `0x82000054` 后面跟 4 个操作数：`0, addr, desc, wh`。
+
+#### 11.52.4 排查方法学（可复用）
+
+- **判据必须用 BAR2 直读**：`mmap /sys/bus/pci/devices/0000:07:00.0/resource2`（256MB），
+  按物理偏移读像素。只靠 GEM mmap 读回会被 CPU cache 骗过（GPU 写与 CPU 读不一致）。
+- **每次用唯一颜色**：避免上一轮的残留像素被误认成本轮结果。早期用固定色扫全 VRAM，
+  扫到的"命中"其实是 ring 命令区里的命令字。
+- **先定位 BO 的物理偏移**：BO 内写两个哨兵值（首/尾），扫 BAR2 找到该 BO 起点，
+  再用公式反解 `(lo, d)`。
+- **落点扫描不能排除 src BO**：曾把 src 里的数据误判为 copy 的"落点"，得出
+  "copy 已经成功、只是 cache 问题"的错误结论（见 §11.52.5）。
+
+#### 11.52.5 未完成：copy 仍未写显存
+
+`0x8200001c`（copy）试过 7 种操作数布局 + 3 种地址编码组合，全部 fence 完成但
+BAR2 里 dst BO 一个字节都没变（dst 预填哨兵 `0x11111111`，提交后 4096 个哨兵原封不动）。
+试过的布局：
+
+| # | 布局 | 结果 |
+|---|---|---|
+| 1 | `fmt, dst, src, wh` | fence=0（超时） |
+| 2 | `fmt, dst, src, wh, D_d, D_s` | fence=0 |
+| 3 | `fmt, dst, src, wh, D_s, D_d` | fence=1，无写入 |
+| 4 | `fmt, dst, src, wh, dst, src, wh` | fence=1，无写入 |
+| 5 | `fmt, dst, src, wh, D_d` | fence=1，无写入 |
+| 6 | `fmt, src, dst, wh` | fence=1，无写入 |
+| 7 | `dst(addr,desc,wh), src(addr,desc,wh)` | fence=1，无写入 |
+
+另外 `0x40001008`（格式状态）取 `0 / 0x200f0 / 0xf0 / 0x600` 四种值也无差异。
+
+厂商抓包里 copy 的形态是 `fmt` + 两组 `(addr, addr, wh)` 三元组（见
+`vendor-2d-ring.txt` 0x2130b0：`01e001ae 02cd0080 00890012 01e0022c 02d10680 00890012`），
+与 fill 的 `addr, desc, wh` 分组不同。下一轮方向：按抓包逐字复刻这 6 个操作数
+（含 `00890012` 这类疑似 rop/掩码字），并检查 copy 是否依赖 fill 之外的
+源 surface 状态（如源 pitch 与目标 pitch 不同时的独立 desc）。
+
+#### 11.52.6 现场状态
+
+- KMD srcversion `FC88973BEE33877D69CB26B`（vendor 门铃，§11.51），未改码
+- git HEAD `45017e0`，工作树干净
+- 探针源码在 `/vol1/1000/Projects/jm9100-oss-work/crashfix/`（j2d_work.c 为 fill 成功版）
