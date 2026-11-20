@@ -158,7 +158,9 @@ mem_info_vram_used_show(struct device *dev, struct device_attribute *attr, char 
 	struct mwv207_device *jdev = dev_get_drvdata(dev);
 	struct ttm_resource_manager *man = ttm_manager_type(&jdev->bdev, TTM_PL_VRAM);
 	u64 used = man ? ttm_resource_manager_usage(man) : 0;
-	return sysfs_emit(buf, "%llu\n", used * PAGE_SIZE);
+	/* FIX(jm9100-oss): 6.6 内核 ttm_resource_manager_usage() 返回字节数,
+	 * 不能再乘 PAGE_SIZE (旧版返回页数)。重启后核对 vram_used < total。 */
+	return sysfs_emit(buf, "%llu\n", used);
 }
 static ssize_t
 mem_info_gtt_total_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -172,7 +174,7 @@ mem_info_gtt_used_show(struct device *dev, struct device_attribute *attr, char *
 	struct mwv207_device *jdev = dev_get_drvdata(dev);
 	struct ttm_resource_manager *man = ttm_manager_type(&jdev->bdev, TTM_PL_TT);
 	u64 used = man ? ttm_resource_manager_usage(man) : 0;
-	return sysfs_emit(buf, "%llu\n", used * PAGE_SIZE);
+	return sysfs_emit(buf, "%llu\n", used);
 }
 static DEVICE_ATTR_RO(mem_info_vram_total);
 static DEVICE_ATTR_RO(mem_info_vram_used);
