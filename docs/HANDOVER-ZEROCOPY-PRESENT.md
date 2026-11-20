@@ -4152,3 +4152,109 @@ present、不做 dirty-region 方案**。原先"因 2D 不通而搁置"的事项
 - 子矩形 copy（带 x/y 偏移）未验证，dirty-region 方案若重开必须先补这一项。
 - 2D 与 PE 的显存带宽争抢是否有优先级/配额可调，未查（本轮只确认了争抢存在）。
 - 若未来 PE 侧出现"长时间阻塞但不占带宽"的形态（如等 vblank），2D 并发才有价值。
+
+### 11.56 窗口态 Present 的 4× 差距到底在哪 —— 2× 渲染 + 2× swap，page flip 一直是通的（2026-11-21 凌晨）
+
+§11.32/§11.36/§11.37 把「窗口态 present 4×」记成一条待办，理由是「厂商 EXA 直渲进
+scanout，我们 glamor 每帧拷贝」。本轮把它拆开量了一遍，结论和当时的提法不同：
+**4× 里约 2× 是纯渲染能力差距，另约 2× 是 `swap` 路径本身的成本，而全屏的 page flip
+一直是通的、窗口态走的不是 flip 而是 copy。**
+
+#### 11.56.1 先复现历史基线
+
+| 口径 | 历史（2026-11-19） | 本轮 | 说明 |
+|---|---|---|---|
+| `glmark2 --size 800x600 -b :duration=2`（default） | 1267 | **1283** | 可复现，无回归 |
+| `glmark2 --fullscreen -b :duration=2`（default） | 582 | **584** | 可复现，无回归 |
+
+#### 11.56.2 4× 的分解：`--frame-end` 是关键词
+
+glmark2 的 `--frame-end` 决定每帧结尾做什么。同一台机、同一个 800×600 窗口：
+
+| `--frame-end` | FPS | 每帧 | 含义 |
+|---|---|---|---|
+| `none` | 253035 | 0.004 ms | 不 swap，纯渲染上限 |
+| `finish` | **5150** | 0.194 ms | glFinish，但仍不 swap |
+| `swap` | **1886** | 0.530 ms | 只 swap |
+| `default` | 1889 | 0.529 ms | glmark2 的默认（swap + 轻量收尾） |
+
+而离屏（`--off-screen`）同场景是 **5236 FPS**。于是：
+
+* 窗口态 `finish`（5150）≈ 离屏（5236），差 1.6% ⇒ **在 swap 之前，窗口态和离屏没有差别，
+  所谓「glamor 每帧拷贝」并没有压在渲染路径上**；
+* 窗口态 `default`（1889）比 `finish`（5150）慢 2.7× ⇒ **多出来的成本全部在 swap 那一步**，
+  每帧约 0.33 ms。
+
+整机 `glmark2` 全套也是同一形态：窗口态 `finish` 2515 / 离屏 2537（几乎相同），
+窗口态 `default` 1239–1283。逐场景（build/texture/shading/bump/…/loop 共 15 项）
+窗口 `finish` 与离屏的差全部 <3%。
+
+窗口尺寸扫描（build，default / finish）也指向「每帧一个固定量级成本」：
+
+| 尺寸 | default | finish | 比值 |
+|---|---|---|---|
+| 300×300 | 6589 | 9531 | 1.45 |
+| 600×450 | 3057 | 6835 | 2.24 |
+| 800×600 | 1908 | 5101 | 2.67 |
+| 1200×900 | 813 | 1671 | 2.06 |
+| 1600×1200 | 547 | 962 | 1.76 |
+| 1920×1080（全屏） | 503 | 1083 | 2.15 |
+
+#### 11.56.3 历史 4× 的另一半：离屏渲染本身
+
+历史对照（§11.36）是「我方窗口 1267 vs 厂商窗口 5246」。本轮实测我方**离屏**只有
+2537–5236（build 场景 5236，全套 2537），厂商窗口态能跑到 5246 ⇒ **其中约 2×
+是纯渲染吞吐差距**（ISA/编译器/驱动层），与 present 无关。把 4× 全算在 present 头上
+是不对的。
+
+#### 11.56.4 全屏其实一直在 page flip（此前记录有误）
+
+给 `present.c` 加临时 FLIPDBG 后实测（已回滚）：
+
+* 全屏 1920×1080：`mwx_present_check_unflip` **PASS**（`pitch=7680 devKind=7680
+  atomic_cap=1 glamor=1`），随后 `mwx_present_flip` 进入 5/5 次，`mwx_do_pageflip`
+  返回 **1**（成功）；
+* 成功路径不打印 `Present-flip` 字样，只有失败才打 ⇒ 早先「`grep -c Present-flip`
+  = 0 所以没 flip」的判据是错的，全屏一直走 flip。
+
+窗口态为什么不 flip：X server 的 `present_check_flip`（`present/present_scmd.c`）
+在调驱动钩子之前就要求 **窗口 clipList 等于 root 全屏、x_off/y_off 为 0、
+pixmap 尺寸与窗口完全一致**。800×600 窗口不满足，直接返回 FALSE，永远走 copy。
+
+#### 11.56.5 窗口态唯一的候选优化：overlay 直扫，实测更慢
+
+DDX 里有一条 zero-copy overlay 路径（`mwx_present_check_overlay` /
+`mwx_present_overlay_flip`，配合 `patches/xserver/0003-present-overlay-zero-copy.patch`
+的 present v2 钩子），默认由 `OverlayEnable` 关闭。本轮把它打开实测（800×600 build）：
+
+| 配置 | FPS | 每帧 |
+|---|---|---|
+| `OverlayEnable off`（默认，copy 路径） | 1889–1960 | 0.51–0.53 ms |
+| `OverlayEnable on`（overlay 直扫） | **261** | **3.84 ms** |
+
+慢 7.2×。日志同时给出两条原因：
+
+```
+overlay: not used (window is clipped or covered by another window); falling back to copy
+overlay: plane 35 commit slot busy, 1 updates deferred in the last second
+overlay: plane 35 commit slot busy, 8 updates deferred in the last second
+```
+
+即：①窗口被判定裁剪/遮挡时直接回落 copy；②overlay 的 plane commit 只有有限个
+slot，连发时排队（与 §11.33 记的「固定 ~4 ms 缓冲释放延迟」是同一件事）。
+⇒ **这条路径在窗口态不可用**，配置已恢复为默认（`OverlayEnable` 未设置），
+DDX 已回滚到 `8f9305e7ec743eabc961dc4043faf082`（与交接单一致，无 FLIPDBG 残留）。
+
+#### 11.56.6 结论
+
+1. 「窗口态 present 4×」不是一个可修的单点缺陷，而是 **2×（离屏渲染吞吐）+ 2×（swap 成本）**。
+2. 窗口态 2× 的 swap 成本来自「窗口 → 后备缓冲拷贝 + DRI3 提交」，其中拷贝走的是
+   **线性后备缓冲**（`MWV207_RES_DEBUG=1`：窗口 800×600 后备 `mode=linear`，客户端纹理
+   `mode=tiled`）。按 §11.37 线性 ≈1.4 Gpx/s，800×600 一帧 480k px ≈ 0.34 ms，
+   与实测 0.33 ms 吻合 ⇒ 这一项是「X pixmap 只能线性导入」的架构性成本。
+3. 全屏有 page flip，窗口态没有，而 present 协议层面不允许窗口态 flip（要求全屏），
+   唯一绕过是 overlay，实测慢 7.2× 不可用。
+4. 因此本项**不作为待办**：要么提升离屏渲染吞吐（另案，属编译器/ISA 层），要么改变
+   X server 的 flip 判定（等于自己维护 present 分叉，收益不明）。§11.32/§11.36/§11.37
+   的历史提法在此更正。
+
