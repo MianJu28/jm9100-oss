@@ -3325,3 +3325,71 @@ MAE 全 0.01（缓存命中的第 1–4 帧与未命中的第 0 帧一致）；�
 （第二遍干净、几乎不耗时），并且 `strings` 查不到自己新加的字符串时不要怀疑代码没进库
 （`debug_printf` 可能被编译掉）。强迫重建：`rm -f src/gallium/drivers/mwv207/libmwv207.a.p/*.o
 src/gallium/drivers/mwv207/libmwv207.a` 再 `ninja`。
+
+### 11.44 JPEG 带重启间隔（DRI/RSTn）的码流：驱动内去掉重启标记后也能真硬解（2026-11-20）
+
+**11.44.1 现象：带 DRI 的 JPEG 在硬件上只解出第一个重启段**
+
+`cjpeg -restart 3` 生成的 384×240 图（宽度本来就是 128 对齐，不需要补零），硬件解出来
+只有第一条 MCU 行是内容、其余全黑，与软件解码逐像素 MAE 107.8，且**没有任何报错**——
+是静默错图。这跟宽度问题无关，是独立的一个坑（此前一直没人测过 DRI 的图）。
+
+**11.44.2 机理与无效假设**
+
+- 驱动在 `restart_interval != 0` 时确实写 `JMDEC_SYNC_MARKER_E=1` 和
+  `JMDEC_PJPEG_REST_FREQ`（`mwv207_dec_jpeg.c` 的 `jpeg_program_vendor()`），
+  但硬件仍然在第一个 `RSTn` 处停下。
+- 试过 `MWV207_JPEG_STREAMALL=0`、`MWV207_JPEG_PJPEG=1`、`MWV207_JPEG_STARTCODE=1`
+  及其组合：`STARTCODE=1` 只把 MAE 从 107.8 降到 41.8（仍然错），其余无变化。
+- 结论：厂商这条路径对“扫描中途插 RSTn”的支持实际上不可用（或者需要没公开的寄存器
+  组合）。继续猜寄存器不如自己把重启去掉。
+
+**11.44.3 处置：驱动内重编码成“单段扫描”（`jpeg_strip_restart()`）**
+
+`mwv207_dec_jpeg.c` 新增 `jpeg_strip_restart()`（约 200 行，与补零共用同一套比特读写/
+Huffman 表结构）：
+
+1. 先整帧解一遍（`jpeg_huff_decode()` + `jpeg_bits_in_getn()`），每到 `RSTn` 边界：
+   `jpeg_bits_in_align_byte()` 丢掉“为字节对齐塞的 1 位”，再吃掉 `FF Dx` 两个字节，
+   并把源侧的 DC 预测器清零。
+2. **DC 差分必须重写**：RSTn 分段时每段 DC 都是相对 0 编的，去掉标记后若原样抄，硬件
+   的预测器会一路累加 → 整段变亮/变暗。所以维护两个预测器：`src_pred[]`（源，遇 RST
+   归零）与 `out_pred[]`（输出，不归零），每块重发 `delta = src_pred - out_pred`，
+   类别用 `jpeg_dc_category()` 重新算。
+3. **AC 系数原样重发**（不涉及预测，符号+附加位照抄）。
+4. 末尾 `jpeg_bits_out_flush()` 补 1 到字节边界，再写 `FF D9`（EOI）——和 §11.43.4
+   同一个坑：没有 EOI，流缓冲里的零字节会被当合法码字继续解。
+5. 去完成单段扫描后，再照常走 §11.43 的补零逻辑；`jpeg_pad_ecs()`/
+   `jpeg_pad_ecs_cached()` 新增 `restart_stripped` 参数，允许对“已去掉重启”的流补零。
+6. `jpeg_program_vendor()` 增加 `restart_stripped` 参数：已去重启时不再写
+   `SYNC_MARKER_E`/`PJPEG_REST_FREQ`（否则硬件还会去找它已经收不到的标记）。
+
+**11.44.4 验证**
+
+| 项目 | 结果 |
+|---|---|
+| 重启间隔 1 / 2 / 5 / 7 / 24 / 100（448×240） | 硬件 vs 软件 MAE **0.00** 全部通过 |
+| 宽度 128 / 256 / 320 / 352 / 448 / 645 / 720 / 1366 / 1920（`-restart 3`） | MAE **0.00** 全部通过（含非对齐宽度：先去重启再补零） |
+| `tests/jpeg-width/check.sh` 新增 DRI 段 | 256/320/448/720/1366 的 PSNR 71.3 / 74.3 / 66.3 / 73.6 / 73.6，`[PASS]` |
+| 回归 VP9 / H.264 | md5 与软件解码一致（`b8c26dfb…` / `440bd158…`） |
+| 回归非 DRI 的 16 个宽度 | `[PASS]`，PSNR 与 §11.43.5 完全一致 |
+
+代价：去重启要整帧解一遍，1366×768 的 200 帧 `-loop 1` 从 0.042 s 涨到 0.167 s
+（0.21 → 0.84 ms/帧，仍比软解 2.5 ms/帧 快），而且这里没做“去重启结果缓存”
+（补零缓存是按去重启后的流做 key 的，同一张图重复解时补零命中、去重启仍每帧跑）。
+
+**11.44.5 边界**
+
+- **4:4:4 与灰度 JPEG 仍然不支持**，但与 DRI 无关：不带 DRI 的 4:4:4/灰度图同样
+  `Failed to end picture decode ... invalid VASurfaceID`（厂商路径只做 4:2:0/4:2:2）。
+- `MWV207_JPEG_NOSTRIP=1` 可退回旧行为（不去重启）：对齐宽度会解出错图、非对齐宽度
+  在补零阶段被判定为不支持而干净丢帧，仅用于对比排查。
+- 去重启失败（表缺失、标记不合法等）时该帧干净丢弃（`frame_skipped` + `DEC_E=0`），
+  不会出错图。
+
+**11.44.6 开关**
+
+| 环境变量 | 作用 |
+|---|---|
+| `MWV207_JPEG_NOSTRIP=1` | 关闭“去重启”，复现旧行为（只解第一个重启段） |
+| `MWV207_JPEG_NOPAD=1` / `MWV207_JPEG_NOPADCACHE=1` | 同 §11.43.7 |

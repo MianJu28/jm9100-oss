@@ -327,13 +327,17 @@ static void
 jpeg_bits_in_fill(struct jpeg_bits_in *b)
 {
    while (b->nacc <= 24 && b->p < b->end) {
-      uint8_t v = *b->p++;
-      /* 熵编码段里的 0xFF00 是转义，还原成 0xFF；其它 0xFFxx 是标记，到此为止 */
+      uint8_t v = *b->p;
+      /* 熵编码段里的 0xFF00 是转义，还原成 0xFF；其它 0xFFxx 是标记（RSTn/EOI），
+       * 停在这里不再吃字节，由调用方决定跳过还是收尾。 */
       if (v == 0xff) {
-         if (b->p < b->end && *b->p == 0x00)
-            b->p++;
-         else
-            b->end = b->p;      /* 后面是标记：不再有数据 */
+         if (b->p + 1 >= b->end)
+            break;
+         if (b->p[1] != 0x00)
+            break;
+         b->p += 2;
+      } else {
+         b->p++;
       }
       b->acc = (b->acc << 8) | v;
       b->nacc += 8;
@@ -361,8 +365,13 @@ jpeg_bits_in_getn(struct jpeg_bits_in *b, int n)
 {
    if (n <= 0)
       return 0;
-   while (b->nacc < n && b->p < b->end)
+   while (b->nacc < n && b->p < b->end) {
+      int before = b->nacc;
+
       jpeg_bits_in_fill(b);
+      if (b->nacc == before)      /* 撞到标记/流尾，fill 没有进展 */
+         break;
+   }
    if (b->nacc < n) {
       /* 位不够（码流被标记截断）：把剩余位吐出来并把流标记成错误 */
       uint32_t v = b->nacc > 0 ? (b->acc & ((1u << b->nacc) - 1u)) : 0u;
@@ -551,7 +560,7 @@ jpeg_reemit_block(struct jpeg_bits_in *in, struct jpeg_bits_out *out,
  * （调用方负责 free）并写 *out_len；不需要或失败返回 NULL。 */
 static uint8_t *
 jpeg_pad_ecs(struct mwv207_jpeg_desc *d, const uint8_t *ecs, uint32_t ecs_len,
-             uint32_t *out_len)
+             uint32_t *out_len, bool restart_stripped)
 {
    struct jpeg_bits_in in = { .p = ecs, .end = ecs + ecs_len };
    struct jpeg_bits_out out = { 0 };
@@ -563,7 +572,8 @@ jpeg_pad_ecs(struct mwv207_jpeg_desc *d, const uint8_t *ecs, uint32_t ecs_len,
 
    /* 带重启间隔（DRI）的码流这里不做：RSTn 标记按字节对齐，补零会让它错位，
     * 需要另写一套“按重启段补”的逻辑。这种图交给上层拒绝、回落软解。 */
-   if (d->num_components < 1 || d->num_components > 3 || d->restart_interval != 0)
+   if (d->num_components < 1 || d->num_components > 3 ||
+       (d->restart_interval != 0 && !restart_stripped))
       return NULL;
    for (i = 0; i < d->num_components; i++) {
       if (d->comp[i].hs < 1 || d->comp[i].vs < 1 ||
@@ -673,7 +683,7 @@ static uint8_t *
 jpeg_pad_ecs_cached(struct mwv207_video_decoder *decoder,
                     struct mwv207_jpeg_desc *d, const uint8_t *ecs,
                     uint32_t ecs_len, uint32_t *out_len, bool *owned,
-                    bool *hit)
+                    bool *hit, bool restart_stripped)
 {
    bool use_cache = !debug_get_bool_option("MWV207_JPEG_NOPADCACHE", false);
    uint32_t crc = 0;
@@ -694,7 +704,7 @@ jpeg_pad_ecs_cached(struct mwv207_video_decoder *decoder,
       }
    }
 
-   uint8_t *buf = jpeg_pad_ecs(d, ecs, ecs_len, out_len);
+   uint8_t *buf = jpeg_pad_ecs(d, ecs, ecs_len, out_len, restart_stripped);
    if (!buf)
       return NULL;
 
@@ -729,7 +739,8 @@ static void
 jpeg_program_vendor(struct mwv207_video_decoder *decoder,
                     struct pipe_video_buffer *target,
                     struct mwv207_jpeg_state *st, uint32_t ecs_len,
-                    uint32_t jmode, uint32_t mb_w, uint32_t mb_h)
+                    uint32_t jmode, uint32_t mb_w, uint32_t mb_h,
+                    bool restart_stripped)
 {
    struct mwv207_video_dec *dec = decoder->decoder;
    struct mwv207_video_reg_buf *reg_buf = dec->reg_buf;
@@ -880,6 +891,196 @@ jpeg_program_vendor(struct mwv207_video_decoder *decoder,
    }
 }
 
+/* ---- 带重启间隔（DRI）的码流：先重编码成一段连续扫描（§11.44） ----
+ *
+ * 硬件（厂商路径）遇到 RSTn 标记就停下，只解出第一个重启段，画面其余部分是黑的。
+ * 所以把 RSTn 去掉：DC 差分在每一段开头是相对 0 编的，去掉标记后必须重新按
+ * “连续差分”写一遍；AC 系数与量化无关，原样重发即可。去完后就是普通单段扫描，
+ * 补零逻辑（jpeg_pad_ecs）可以照常跑。 */
+
+/* JPEG 的附加位还原：n 位无符号值 v 里，小于 2^(n-1) 的是负数 */
+static int32_t
+jpeg_extend(int32_t v, uint32_t n)
+{
+   if (n == 0)
+      return 0;
+   if (v < (int32_t)(1u << (n - 1)))
+      return v - (int32_t)((1u << n) - 1u);
+   return v;
+}
+
+/* DC 差分要发几位（等于 |v| 的比特长度，0 用 0 位 = 类别 0） */
+static uint32_t
+jpeg_dc_category(int32_t v)
+{
+   uint32_t a = v < 0 ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
+   uint32_t n = 0;
+
+   while (a) {
+      n++;
+      a >>= 1;
+   }
+   return n;
+}
+
+/* 丢弃不足一字节的余位（RSTn 之前码流会被 1 填充到字节边界） */
+static void
+jpeg_bits_in_align_byte(struct jpeg_bits_in *b)
+{
+   b->nacc -= b->nacc % 8;
+}
+
+static bool
+jpeg_bits_in_read_marker(struct jpeg_bits_in *b, uint8_t *marker)
+{
+   if (b->p + 2 > b->end || b->p[0] != 0xff)
+      return false;
+   *marker = b->p[1];
+   b->p += 2;
+   return true;
+}
+
+/* 把带 RSTn 的 ECS 重发成单段扫描（无重启标记），成功返回 malloc 缓冲 */
+static uint8_t *
+jpeg_strip_restart(struct mwv207_jpeg_desc *d, const uint8_t *ecs,
+                   uint32_t ecs_len, uint32_t *out_len)
+{
+   struct jpeg_bits_in in = { .p = ecs, .end = ecs + ecs_len };
+   struct jpeg_bits_out out = { 0 };
+   struct jpeg_vlc dcl[4], acl[4];
+   struct jpeg_vlc_enc dce[4], ace[4];
+   int32_t src_pred[4] = { 0 }, out_pred[4] = { 0 };
+   uint32_t hmax = 1, vmax = 1, mcux, mcuy, blocks = 0, i;
+   const uint32_t ri = d->restart_interval;
+
+   if (d->num_components < 1 || d->num_components > 3 || ri == 0)
+      return NULL;
+   for (i = 0; i < d->num_components; i++) {
+      if (d->comp[i].hs < 1 || d->comp[i].vs < 1 ||
+          d->comp[i].hs > 4 || d->comp[i].vs > 4)
+         return NULL;
+      if (d->comp[i].hs > hmax)
+         hmax = d->comp[i].hs;
+      if (d->comp[i].vs > vmax)
+         vmax = d->comp[i].vs;
+      blocks += d->comp[i].hs * d->comp[i].vs;
+   }
+   if (128 % (8 * hmax) != 0)
+      return NULL;
+   mcux = (d->width + 8 * hmax - 1) / (8 * hmax);
+   mcuy = (d->height + 8 * vmax - 1) / (8 * vmax);
+   if (mcux == 0 || mcuy == 0)
+      return NULL;
+
+   for (i = 0; i < d->num_components; i++) {
+      uint32_t ds = MIN2(d->dc_sel[i], 1u), as = MIN2(d->ac_sel[i], 1u);
+
+      if (!d->hload[ds] || !d->hload[as])
+         return NULL;
+      jpeg_vlc_build_dec(&dcl[i], d->dc_cnt[ds], d->dc_val[ds]);
+      jpeg_vlc_build_dec(&acl[i], d->ac_cnt[as], d->ac_val[as]);
+      jpeg_vlc_build_enc(&dce[i], d->dc_cnt[ds], d->dc_val[ds]);
+      jpeg_vlc_build_enc(&ace[i], d->ac_cnt[as], d->ac_val[as]);
+   }
+
+   /* 上界：DC 类别变长最多每块多 2 字节，再加上尾部 EOI 与余量 */
+   out.cap = (size_t)ecs_len + (size_t)mcux * mcuy * blocks * 2 + 64;
+   out.buf = malloc(out.cap);
+   if (!out.buf)
+      return NULL;
+
+   uint32_t total = mcux * mcuy;
+
+   for (uint32_t m = 0; m < total; m++) {
+      if (m && (m % ri) == 0) {
+         /* 重启边界：源流的 DC 预测器归零，并把 RSTn 吃掉 */
+         uint8_t marker;
+
+         jpeg_bits_in_align_byte(&in);
+         if (!jpeg_bits_in_read_marker(&in, &marker) ||
+             marker < 0xd0 || marker > 0xd7)
+            goto fail;
+         for (i = 0; i < d->num_components; i++)
+            src_pred[i] = 0;
+      }
+      for (uint32_t c = 0; c < d->num_components; c++) {
+         for (uint32_t blk = 0; blk < d->comp[c].hs * d->comp[c].vs; blk++) {
+            int s = jpeg_huff_decode(&in, &dcl[c]);
+            int32_t delta, abs_dc, out_delta;
+            uint32_t cat, bits;
+
+            if (s < 0 || s > 16)
+               goto fail;
+            abs_dc = src_pred[c];
+            if (s) {
+               uint32_t v = jpeg_bits_in_getn(&in, s);
+
+               if (in.err)
+                  goto fail;
+               delta = jpeg_extend((int32_t)v, (uint32_t)s);
+            } else {
+               delta = 0;
+            }
+            abs_dc = src_pred[c] = src_pred[c] + delta;
+            out_delta = abs_dc - out_pred[c];
+            out_pred[c] = abs_dc;
+            cat = jpeg_dc_category(out_delta);
+            if (cat > 16 || !dce[c].have[cat])
+               goto fail;
+            jpeg_bits_out_put(&out, dce[c].code[cat], dce[c].len[cat]);
+            if (cat) {
+               bits = out_delta < 0 ?
+                  (uint32_t)(out_delta + (int32_t)((1u << cat) - 1u)) :
+                  (uint32_t)out_delta;
+               jpeg_bits_out_put(&out, bits, (int)cat);
+            }
+
+            int k = 1;
+
+            while (k < 64) {
+               int r = jpeg_huff_decode(&in, &acl[c]);
+               int run, size;
+
+               if (r < 0 || !ace[c].have[r])
+                  goto fail;
+               run = r >> 4;
+               size = r & 15;
+               jpeg_bits_out_put(&out, ace[c].code[r], ace[c].len[r]);
+               if (size == 0) {
+                  if (run == 15) {
+                     k += 16;
+                     continue;
+                  }
+                  break;
+               }
+               k += run;
+               if (k > 63)
+                  goto fail;
+               jpeg_bits_out_put(&out, jpeg_bits_in_getn(&in, size), size);
+               if (in.err || out.err)
+                  goto fail;
+               k += 1;
+            }
+         }
+      }
+      if (in.err || out.err)
+         goto fail;
+   }
+
+   jpeg_bits_out_flush(&out);
+   /* 和补零一样要以 EOI 收尾，否则流缓冲的零字节会被当成合法码字继续解 */
+   if (out.len + 2 > out.cap)
+      goto fail;
+   out.buf[out.len++] = 0xff;
+   out.buf[out.len++] = 0xd9;
+   *out_len = (uint32_t)out.len;
+   return out.buf;
+
+fail:
+   free(out.buf);
+   return NULL;
+}
+
 void
 mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
                          struct pipe_video_buffer *target)
@@ -939,9 +1140,32 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
     * ceil(w/128)*8 列（每行末尾补全零 MCU）。前提是输出面的 Y stride 已经
     * 覆盖补出来的宽度，否则多出来的列会写越行尾到下一行 —— 这时宁可不补，
     * 让上层（VA 前端）拒绝掉这个尺寸、回落软件解码。 */
-   uint8_t *pad_buf = NULL;
+   uint8_t *scan_buf = NULL;      /* 去重启后的扫描（本函数 free） */
+   uint8_t *pad_buf = NULL;       /* 补零结果（可能来自缓存，不一定 free） */
    uint32_t pad_len = 0;
    bool pad_owned = false;
+   bool restart_stripped = false;
+   const uint8_t *ecs_src = whole ? base : (base + d->ecs_offset);
+
+   if (!whole && d->restart_interval &&
+       !debug_get_bool_option("MWV207_JPEG_NOSTRIP", false)) {
+      /* 硬件遇到 RSTn 就停下（只解出第一个重启段，其余全黑），先把重启标记
+       * 去掉、DC 差分改成整段连续，再交给后面的补零逻辑（§11.44）。 */
+      uint32_t strip_len = 0;
+
+      scan_buf = jpeg_strip_restart(d, ecs_src, ecs_len, &strip_len);
+      if (!scan_buf) {
+         debug_printf("mwv207: JPEG %ux%u 带重启间隔且无法重编码，丢帧\n",
+                      width, height);
+         reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+         decoder->frame_skipped = true;
+         return;
+      }
+      ecs_src = scan_buf;
+      ecs_len = strip_len;
+      restart_stripped = true;
+   }
+
    if (!whole) {
       uint32_t hmax = 1, per_col = 8, mcux, cols_h, cols_px, out_y_stride;
       unsigned i;
@@ -964,10 +1188,13 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
          if (!debug_get_bool_option("MWV207_JPEG_NOPAD", false) &&
              out_y_stride >= cols_px) {
             bool hit = false;
-            pad_buf = jpeg_pad_ecs_cached(decoder, d, base + d->ecs_offset,
-                                          ecs_len, &pad_len, &pad_owned, &hit);
-            if (pad_buf)
+            pad_buf = jpeg_pad_ecs_cached(decoder, d, ecs_src, ecs_len,
+                                          &pad_len, &pad_owned, &hit,
+                                          restart_stripped);
+            if (pad_buf) {
+               ecs_src = pad_buf;
                ecs_len = pad_len;
+            }
          }
          if (!pad_buf) {
             /* 补不了（带重启间隔/图文四/灰度等，或输出面 stride 不够）：
@@ -997,8 +1224,9 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
                                                 stream_need, stream_usage);
       st->stream_size = stream_need;
    }
-   memcpy(st->stream->virtual_addr,
-          pad_buf ? pad_buf : (base + (whole ? 0 : d->ecs_offset)), ecs_len);
+   memcpy(st->stream->virtual_addr, ecs_src, ecs_len);
+   free(scan_buf);
+   scan_buf = NULL;
    if (pad_owned)
       free(pad_buf);
    pad_buf = NULL;
@@ -1048,7 +1276,8 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
          reg_buf->set_reg(reg_buf, JMDEC_DEC_TAB_SWAP, atoi(getenv("MWV207_JPEG_TABSWAP")));
       if (getenv("MWV207_JPEG_STRMSWAP"))
          reg_buf->set_reg(reg_buf, JMDEC_DEC_STRM_SWAP, atoi(getenv("MWV207_JPEG_STRMSWAP")));
-      jpeg_program_vendor(decoder, target, st, ecs_len, jmode_v, mb_w, mb_h);
+      jpeg_program_vendor(decoder, target, st, ecs_len, jmode_v, mb_w, mb_h,
+                          restart_stripped);
       return;
    }
 
@@ -1096,7 +1325,7 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
    if (d->ac_sel[1] == 1) reg_buf->set_reg(reg_buf, JMDEC_CB_AC_VLCTABLE, 1);
    if (d->dc_sel[2] == 1) reg_buf->set_reg(reg_buf, JMDEC_CR_DC_VLCTABLE, 1);
    if (d->ac_sel[2] == 1) reg_buf->set_reg(reg_buf, JMDEC_CR_AC_VLCTABLE, 1);
-   if (d->restart_interval) {
+   if (d->restart_interval && !restart_stripped) {
       reg_buf->set_reg(reg_buf, JMDEC_SYNC_MARKER_E, 1);
       reg_buf->set_reg(reg_buf, JMDEC_PJPEG_REST_FREQ, d->restart_interval);
    }

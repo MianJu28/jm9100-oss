@@ -9,6 +9,10 @@
 #      jpeg_pad_ecs()），每个 MCU 行尾补若干个“全零 MCU”。
 # 两者同时满足时，任意宽度都由硬件正确解出，不再回落软解。
 #
+# 另外验证带重启间隔（DRI/RSTn）的码流（§11.44，需要 cjpeg）：
+#   硬件遇到 RSTn 就会停下、只解第一个重启段，驱动先把重启标记去掉并把 DC 差分
+#   改成整段连续，再走补零，所以带 restart 的图也应该是硬件解对。
+#
 # 本脚本验证三件事：
 #   1. 每个宽度都真的走了硬解（没有 “resolution not supported”）；
 #   2. 硬解输出接近全范围参考（PSNR ≥ 55，对齐/非对齐同一阈值）；
@@ -88,6 +92,31 @@ for w in "${WIDTHS[@]}"; do
    fi
    printf '%-6s %-6s %-8s %-9s %-6s %s\n' "$w" "$cols" "$pad" "$cls" "$p" "$verdict"
 done
+
+# ---- 带重启间隔（DRI/RSTn）的码流（§11.44）----
+if command -v cjpeg >/dev/null; then
+   printf '\n[重启间隔 DRI] cjpeg -restart 3 生成的码流（先去掉 RSTn 再补零）\n'
+   printf '%-6s %-8s %-6s %s\n' w restart psnr verdict
+   IFS=',' read -r -a DRIW <<< "${DRI_WIDTHS:-256,320,448,720,1366}"
+   for w in "${DRIW[@]}"; do
+      g="$WORK/g$w.jpg"; p="$WORK/p$w.ppm"; d="$WORK/dri$w.jpg"
+      h="$WORK/dh$w.raw"; f="$WORK/df$w.raw"
+      [ -f "$g" ] || ffmpeg -y -loglevel error -i "$SRC" -vf "scale=${w}:240" -q:v 2 \
+         -pix_fmt yuvj420p "$g" || { echo "[FAIL] 生成 ${w} 失败"; fail=1; continue; }
+      ffmpeg -y -loglevel error -i "$g" -vcodec ppm -f image2 "$p" || { fail=1; continue; }
+      cjpeg -restart 3 -sample 2x2 -outfile "$d" "$p" || { echo "[FAIL] cjpeg $w"; fail=1; continue; }
+      rm -f "$h" "$f"
+      ffmpeg -y -loglevel warning -hwaccel vaapi -vaapi_device "$DEV" -i "$d" \
+         -f rawvideo -pix_fmt nv12 "$h" 2>"$WORK/dri$w.log"
+      ffmpeg -y -loglevel error -i "$d" -vf "scale=in_range=full:out_range=full" \
+         -f rawvideo -pix_fmt nv12 "$f"
+      dp=$(psnr "$h" "$f")
+      if ge "$dp" 55; then verdict=ok; else verdict="FAIL(PSNR=$dp)"; fail=1; fi
+      printf '%-6s %-8s %-6s %s\n' "$w" 3 "$dp" "$verdict"
+   done
+else
+   echo "[跳过] 没有 cjpeg，不测带重启间隔的码流"
+fi
 
 if [ "$fail" = 0 ]; then echo "[PASS] 全部宽度符合预期"; else echo "[FAIL] 有宽度不符合预期"; fi
 exit "$fail"
