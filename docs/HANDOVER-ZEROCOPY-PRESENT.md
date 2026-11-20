@@ -3616,3 +3616,31 @@ return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 **11.47.5 边界/待验证**
 - 需用户手动重启后用 xdotool 做交互压测（打开设置页、反复点房间）验证不再卡顿/崩溃；本轮只完成到 stage，交互实测留待重启后。
 - 该修复不提高 GTT 1.8GB 物理硬顶，只把"撞顶时的同步自旋"变成"快速失败 + VRAM 兜底"。
+
+### 11.48 交互仍卡：proactive GTT→VRAM 分流，避免每次分配先撞满 TT（2026-11-20 17:5x）
+
+**11.48.1 现象（§11.47 修复后复测）**
+- 用户反馈"交互还是会卡"（打开设置页/点房间）。重启后确认新模块生效：`srcversion=C9C203F9DFC2FFE7E741CB3`（§11.47 的 gfp_retry_mayfail 版）；UMD 仍 payload-53。
+- 现场：`gtt_used` 钉死在 1.81GB（1814859776~1823772672，即硬件硬顶）、`vram_used` ~873-894MB；pure_live 的 io.flutter.rast 线程 70-82% CPU。`failed to create bo` 已消失（VRAM spill 在兜底），但交互仍卡。
+- dmesg：GFP 标志已从 `0x100cc1` 变为 `0x104cc1`（`__GFP_RETRY_MAYFAIL` 生效的证据），但仍每 ~11s 一次 `page allocation failure: order:0, mode:0x104cc1`，调用链同 §11.47（`ttm_pool_alloc → mwv207_ttm_tt_populate → ttm_bo_validate → mwv207_gem_create`）。Mem-Info：Normal 还有 ~7GB 空闲，但 ZONE_DMA `0*4096kB`（见底）。
+
+**11.48.2 机理：gfp_retry_mayfail 改变的是"失败方式"，没改变"分配先撞 TT"**
+- §11.47 让 ZONE_DMA 见底时分配**快速失败**而不是同步自旋；§11.46 的 VRAM spill 在失败后兜底。两者合起来消除了"失败后崩溃"。
+- 但每次交互/新帧分配仍然**先尝试 TT（GTT）**：TT 已在 1.81GB 硬顶 → 触发 TTM 的 reclaim 扫描 → 即使快速失败也要走一遍回收路径，这个过程本身消耗时间，表现为卡顿/掉帧。
+- 根因约束不变：本机 DMA32 zone 不存在（`/proc/zoneinfo`：DMA managed≈453313 页≈1.8GB、DMA32 managed=0、Normal managed≈3589147）、GPU 只有 32 位 PTE（`bo_gpu_phys=页帧号<<12`）、无 IOMMU ⇒ GTT 物理上限 ~1.8GB 无法从根上扩大，只能**分流**。
+
+**11.48.3 修复：proactive GTT→VRAM 分流（模块参数 `gtt_spill_mb`）**
+- `src/kernel-6.6/mwv207_gem.c` 的 `mwv207_gem_create()` 开头加一段（marker `FIX(jm9100-oss): proactive 分流`）：读 `ttm_manager_type(&jdev->bdev, TTM_PL_TT)` + `ttm_resource_manager_usage()`（6.6 返回**字节数**，勿乘 PAGE_SIZE）得到 TT 用量；若超过阈值 `gtt_spill_mb`（默认 **1200** MiB，模块参数可 `modprobe mwv207.gtt_spill_mb=600` 现场调；0=关闭），且该 BO 请求 GTT（`preferred_domain & 0x4`），则分配前就 `preferred_domain |= 0x2; flags |= (1<<0)`，让 placement 含 VRAM 并置 CPU_ACCESS 把 VRAM lpfn 限到 visible_vram_size（落 BAR2 CPU 可见窗口，io_mem_reserve 才允许 mmap；超出可见区由 fault 时滑动窗口处理）。placement_from_domain() 按 VRAM→TT→SYSTEM 顺序填充，TTM 优先落 VRAM ⇒ 新 BO 不再先撞满的 TT。
+- 阈值 1200MiB 的依据：TT 停在 1.2GB 时 ZONE_DMA（managed≈1.8GB）还有约 600MB 余量，不会触发 GFP_DMA 分配失败/回收自旋；同时保留 TT 作第二 placement，VRAM 满时仍可回落 TT。
+- 兼容失败重试：原 3-stage retry（清 CPU_ACCESS → 加 SYSTEM → VRAM spill）的 stage 1 在 `proactive_vram==true` 时**跳过清 bit0**，避免破坏 VRAM visible 窗口约束（否则 BO 落 BAR2 外 mmap 会 -EINVAL）。
+
+**11.48.4 构建与部署状态**
+- KMD 编译通过；新模块 `srcversion=A7B6D84352CE33786B031BA`（旧 C9C203F9…）、5989824 B、`gtt_spill_mb` 参数已编入（`/sbin/modinfo ... | grep parm` 可见）。
+- 已用 `switch-mwv207.sh kmd stage` 暂存：装到 `/lib/modules/6.6.159-arm64-desktop-hwe/updates/dkms/mwv207.ko` + 同步 DKMS 1.0.0 产物 + depmod。update-initramfs 又触发 plymouth hook 段错误（既有问题），但 `unmkinitramfs` 确认 initrd 内嵌 ko 的 srcversion 就是 A7B6D843…（段错误不影响 ko 嵌入）。**当前运行模块仍 C9C203F9…，重启后生效**。
+- UMD 无需改动，仍 payload-53（DRI df1878c5b069… / VA 9a393ffefe2b…）。
+- 提交：`7b1f875 kmd: proactive GTT->VRAM 分流, 避免交互时 ZONE_DMA 自旋(PureLive)`。
+
+**11.48.5 待验证与边界**
+- 待用户重启后验证：`cat /sys/module/mwv207/srcversion` 应为 `A7B6D84352CE33786B031BA`；xdotool 交互压测（反复打开设置页/点房间）确认不再卡顿。
+- 阈值可调：若仍有偶发卡顿，可 `echo 600 > /sys/module/mwv207/parameters/gtt_spill_mb`（或 modprobe 参数）降低 TT 上限、更早分流；若 VRAM 压力过大则调高。0=退回旧行为。
+- 本修复不扩大 GTT 硬顶（硬件 32 位 PTE/DMA32 缺失决定 ~1.8GB），只在 TT 高水位时改变新 BO 的 placement 优先级；VRAM 池 ~2GB 但与显示/其他客户端共享。
