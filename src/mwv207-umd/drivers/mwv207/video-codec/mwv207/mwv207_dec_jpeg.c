@@ -1202,6 +1202,7 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
             debug_printf("mwv207: JPEG %ux%u 需要补零 MCU 但不受支持"
                          "（stride %u 需 >= %u），丢帧\n",
                          width, height, out_y_stride, cols_px);
+            free(scan_buf);
             reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
             decoder->frame_skipped = true;
             return;
