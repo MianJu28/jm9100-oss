@@ -95,6 +95,16 @@ static int mwv207_gem_create(struct mwv207_device *jdev,
 {
 	struct mwv207_bo *jbo;
 	int ret;
+	/* FIX(jm9100-oss): PureLive 长跑时把 GTT(TT)/DMA32 页池填到 ~1.8GB
+	 * 物理上限(dma_mask=32、无 IOMMU、DMA32 zone 不存在,bare metal 只有
+	 * 低 2GB 可寻址 RAM), SYSTEM(0x1) 兜底同源无效, 提高
+	 * dma32_pages_limit 也无效。VRAM 是独立的 ~2GB 池且几乎全空,
+	 * 分配失败时把 VRAM(0x2) 加进 placement 再试一次, 让 TTM 优先落
+	 * VRAM(BAR2 256MB 可见区, CPU 侧 WC 映射照常可用)。
+	 * 用显式 stage 布尔量推进, 避免恢复 flag 后重试分支互相回跳成死循环。*/
+	bool cpu_flag_cleared = false;
+	bool system_tried = false;
+	bool vram_spill = false;
 
 	*gobj = NULL;
 retry:
@@ -103,22 +113,33 @@ retry:
 			preferred_domain, flags, &jbo);
 	if (ret) {
 		if (ret != -ERESTARTSYS) {
-			if (flags & (1<<0)) {
-				flags &= ~(1<<0);
-				goto retry;
-			}
 			/* 原来的重试只覆盖两种窄情况: CPU_ACCESS flag 和
 			 * VRAM-only(0x2)。PureLive 崩溃的 BO 是 GTT(0x4),
 			 * 第一次带 CPU_ACCESS 失败、清 flag 再试仍失败, 就直接
-			 * 把 -ENOMEM 返回给用户态, 没有最后一道兜底。
-			 *
-			 * FIX(jm9100-oss): 任何域都把 TTM_PL_SYSTEM(0x1) 加进
-			 * placement 再试一次。SYSTEM 域用普通系统页, 不需要
-			 * 32 位 DMA 映射, 几十 MiB 的分配一定成功; GPU 真正
-			 * 要用时提交路径(mwv207_submit.c)会把 SYSTEM BO 迁到
-			 * TT/VRAM。用位判断而非 ==0x2 也顺带覆盖 0x6 等组合域。*/
-			if (!(preferred_domain & 0x1)) {
+			 * 把 -ENOMEM 返回给用户态, 没有最后一道兜底。*/
+			/* 1) 先清 CPU_ACCESS flag 重试一次(原逻辑) */
+			if ((flags & (1<<0)) && !cpu_flag_cleared) {
+				flags &= ~(1<<0);
+				cpu_flag_cleared = true;
+				goto retry;
+			}
+			/* 2) 任何域都把 TTM_PL_SYSTEM(0x1) 加进 placement 再试:
+			 * SYSTEM 用普通系统页, 提交路径会把 BO 迁到 TT/VRAM。
+			 * 但 use_dma32=true 时 SYSTEM 页同样来自 DMA32 池, 对
+			 * PureLive 这种把池填满的场景并不总能救回来。*/
+			if (!system_tried && !(preferred_domain & 0x1)) {
 				preferred_domain |= 0x1;
+				system_tried = true;
+				goto retry;
+			}
+			/* 3) SYSTEM 仍失败(TT/DMA32 池满)时把 VRAM 加进 placement:
+			 * VRAM 池与 DMA32 独立且几乎全空。恢复 bit0(CPU_ACCESS)
+			 * 使 placement 的 lpfn 限到 visible_vram_size, 保证落在
+			 * BAR2 的 CPU 可见窗口内, io_mem_reserve 才允许 mmap。*/
+			if (!vram_spill) {
+				vram_spill = true;
+				preferred_domain |= 0x2;
+				flags |= (1<<0);
 				goto retry;
 			}
 			DRM_DEBUG("Failed to allocate GEM object (%lld, %d, %llu, %d)\n",

@@ -186,6 +186,20 @@ no_slab:
 
    err = drmCommandWriteRead(ws->fd, 0x1, &args, sizeof(args));
    if (err < 0) {
+      /* FIX(jm9100-oss): GEM_CREATE 失败时原来直接放弃, 但失败往往只是
+       * TT/DMA32 页池瞬时打满(PureLive 长跑把 32 位可寻址内存吃到
+       * ~1.8GB 上限)。pb_cache 里可能缓存着几百 MB 已空闲的 BO,
+       * slab 分配失败路径(上面)已经这么做, 这里补上同样的回收再重试,
+       * 让缓存的 BO 先归还给 KMD 再申请, 避免无谓地丢帧/崩溃。
+       * 无条件回收(不看 REUSE flag): 失败的 BO 多数只带 CPU_ACCESS,
+       * pb_cache_release_all_buffers 只释放引用计数为 0 的缓存 BO,
+       * 对正在使用的 BO 无影响。仍失败才打印并返回 NULL。*/
+      {
+         mwv207_clean_up_buffer_managers(ws);
+         err = drmCommandWriteRead(ws->fd, 0x1, &args, sizeof(args));
+      }
+   }
+   if (err < 0) {
       fprintf(stderr, "mwv207: failed to create bo, size: 0x%lx, domain: 0x%x\n",
             size, domain);
       FREE(bo);
