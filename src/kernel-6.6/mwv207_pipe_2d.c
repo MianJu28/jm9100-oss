@@ -652,14 +652,16 @@ static struct dma_fence *pipe_2d_append_fence(struct mwv207_pipe_2d *pipe)
 	*pipe->tail++ = 0x40000000 | fence->sync_reg;
 	*pipe->tail++ = fence->sync_val;
 	/*
-	 * 同步写命令只有 8 字节，后面必须补两个 NOP 才能让整段（header +
-	 * payload + sync + wait 尾）保持 16 字节对齐——厂商 j9_gelatinizable()
-	 * 也是先 sync 写、再按 16 对齐补 J9_EMBASSADRESS，然后才放 wait 尾。
-	 * 少这两个字会让 header.byte16_cnt 与真实长度不符，引擎把 wait 尾当
-	 * 载荷的一部分解析。
+	 * FIX(jm9100-oss): 2D 完成中断由引擎执行“写 0x6000”命令触发——vendor
+	 * 5.10 append_fence 链首即写 0x6000=seqno，ISR 读 0x6000 判断完成。
+	 * OSS 历史实现只写 0x6004+ 私有 sync，从不写 0x6000，硬件无从得知完成
+	 * seqno，hwirq 17 永不断言、fence 永不 signal、所有 2D 提交 5s 超时。
+	 * 这里在私有 sync 之后补一条写 0x6000 触发完成中断；放最后是为保证
+	 * ISR 进来时上面的私有 sync_val 已就位。字数不变（4 字 = 16 字节对齐），
+	 * header 跨度计算不变；fence 完成判定仍走原有私有 sync 比对。
 	 */
-	*pipe->tail++ = 0x80000000;
-	*pipe->tail++ = 0x80000000;
+	*pipe->tail++ = 0x40000000 | 0x6000;
+	*pipe->tail++ = (u32)(fence->base.seqno & 0xffff);
 
 	dma_fence_get(&fence->base);
 	return &fence->base;
