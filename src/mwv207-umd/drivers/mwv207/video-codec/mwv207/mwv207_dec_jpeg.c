@@ -268,6 +268,338 @@ jpeg_set_addr(struct mwv207_video_reg_buf *reg_buf, uint32_t id_lsb,
    reg_buf->set_addr_reg(reg_buf, id_lsb, bo, offset, MWV207_BO_ACC_FLAG_WRITE);
 }
 
+/* ---------------------------------------------------------------------------
+ * FIX(jm9100-oss): 码流补零 —— 让宽度不是 128 像素粒度的 JPEG 真正走硬解。
+ *
+ * MWV207 的 JPEG 核按 PIC_MB_WIDTH=（128 像素为单位）的列数扫码流，也就是
+ * 每行 ceil(w/128)*8 个 MCU；而 JPEG 码流里只有 ceil(w/16) 列。缺的列在
+ * **每行末尾**，硬件于是把下一行的数据当成上一行剩下的 MCU 吃掉 —— 表现
+ * 就是“第一行正确、之后整体斜移”（实测 320/448/160 全是这种形态）。
+ *
+ * 对策：把熵编码段（ECS）逐 MCU 解出来重新发一遍，在每行最后一个真 MCU
+ * 之后补若干个“全零 MCU”（每个块 DC 差分 0 + AC EOB）。补出来的列落在
+ * 图像右侧，由 PPU 的 OUT_WIDTH 裁掉。
+ *
+ * 配套前提（缺一不可）：目标面的 stride 必须 >= ceil(w/128)*128，否则补出来
+ * 的行会越过行尾。见 mwv207_video_buffer.c 的 128 对齐（MWV207_VIDEO_BUF_ALIGN128）。
+ *
+ * 关闭开关：MWV207_JPEG_NOPAD=1。
+ * ------------------------------------------------------------------------- */
+
+struct jpeg_bits_in {
+   const uint8_t *p, *end;
+   uint32_t acc;
+   int nacc;
+   bool err;
+};
+
+struct jpeg_bits_out {
+   uint8_t *buf;
+   size_t cap, len;
+   uint32_t acc;
+   int nacc;
+   bool err;
+};
+
+struct jpeg_vlc {
+   int32_t mincode[17];
+   int32_t maxcode[18];
+   int32_t valptr[17];
+   const uint8_t *vals;
+};
+
+struct jpeg_vlc_enc {
+   bool have[256];
+   uint8_t len[256];
+   uint16_t code[256];
+};
+
+static void
+jpeg_bits_in_fill(struct jpeg_bits_in *b)
+{
+   while (b->nacc <= 24 && b->p < b->end) {
+      uint8_t v = *b->p++;
+      /* 熵编码段里的 0xFF00 是转义，还原成 0xFF；其它 0xFFxx 是标记，到此为止 */
+      if (v == 0xff) {
+         if (b->p < b->end && *b->p == 0x00)
+            b->p++;
+         else
+            b->end = b->p;      /* 后面是标记：不再有数据 */
+      }
+      b->acc = (b->acc << 8) | v;
+      b->nacc += 8;
+   }
+}
+
+static int
+jpeg_bits_in_get(struct jpeg_bits_in *b)
+{
+   if (b->nacc == 0) {
+      jpeg_bits_in_fill(b);
+      if (b->nacc == 0) {
+         b->err = true;
+         return 0;
+      }
+   }
+   b->nacc--;
+   return (int)((b->acc >> b->nacc) & 1u);
+}
+
+static uint32_t
+jpeg_bits_in_getn(struct jpeg_bits_in *b, int n)
+{
+   uint32_t v = 0;
+
+   while (n-- > 0)
+      v = (v << 1) | (uint32_t)jpeg_bits_in_get(b);
+   return v;
+}
+
+static void
+jpeg_bits_out_byte(struct jpeg_bits_out *b, uint8_t v)
+{
+   if (b->len + 2 > b->cap) {
+      b->err = true;
+      return;
+   }
+   b->buf[b->len++] = v;
+   if (v == 0xff)
+      b->buf[b->len++] = 0x00;
+}
+
+static void
+jpeg_bits_out_put(struct jpeg_bits_out *b, uint32_t v, int n)
+{
+   if (n <= 0)
+      return;
+   b->acc = (b->acc << n) | (v & ((n >= 32) ? 0xffffffffu : ((1u << n) - 1u)));
+   b->nacc += n;
+   while (b->nacc >= 8) {
+      b->nacc -= 8;
+      jpeg_bits_out_byte(b, (uint8_t)((b->acc >> b->nacc) & 0xffu));
+   }
+}
+
+/* 收尾：用 1 补到字节边界（JPEG 允许的填充） */
+static void
+jpeg_bits_out_flush(struct jpeg_bits_out *b)
+{
+   if (b->nacc > 0) {
+      int n = 8 - b->nacc;
+      jpeg_bits_out_put(b, (1u << n) - 1u, n);
+   }
+}
+
+static void
+jpeg_vlc_build_dec(struct jpeg_vlc *t, const uint8_t *cnt, const uint8_t *vals)
+{
+   int32_t code = 0;
+   uint32_t i, k = 0;
+
+   t->vals = vals;
+   for (i = 1; i <= 16; i++) {
+      t->valptr[i] = (int32_t)k;
+      t->mincode[i] = code;
+      code += cnt[i - 1];
+      k += cnt[i - 1];
+      t->maxcode[i] = cnt[i - 1] ? code - 1 : -1;
+      code <<= 1;
+   }
+   t->maxcode[17] = 0x7fffffff;
+}
+
+static void
+jpeg_vlc_build_enc(struct jpeg_vlc_enc *e, const uint8_t *cnt, const uint8_t *vals)
+{
+   int32_t code = 0;
+   uint32_t k = 0;
+
+   memset(e, 0, sizeof(*e));
+   for (int l = 1; l <= 16; l++) {
+      for (int i = 0; i < cnt[l - 1]; i++) {
+         uint8_t sym = vals[k++];
+         e->have[sym] = true;
+         e->len[sym] = (uint8_t)l;
+         e->code[sym] = (uint32_t)code;
+         code++;
+      }
+      code <<= 1;
+   }
+}
+
+static int
+jpeg_huff_decode(struct jpeg_bits_in *b, const struct jpeg_vlc *t)
+{
+   int32_t code = 0;
+
+   for (int l = 1; l <= 16; l++) {
+      code = (code << 1) | jpeg_bits_in_get(b);
+      if (b->err)
+         return -1;
+      if (code <= t->maxcode[l]) {
+         int32_t idx = t->valptr[l] + (code - t->mincode[l]);
+         if (idx < 0 || idx >= 256)
+            return -1;
+         return t->vals[idx];
+      }
+   }
+   return -1;
+}
+
+/* 解一个块（DC + AC）并按同一套表原样重发；失败表示码流/表不对劲 */
+static bool
+jpeg_reemit_block(struct jpeg_bits_in *in, struct jpeg_bits_out *out,
+                  const struct jpeg_vlc *dc, const struct jpeg_vlc_enc *dce,
+                  const struct jpeg_vlc *ac, const struct jpeg_vlc_enc *ace)
+{
+   int s = jpeg_huff_decode(in, dc);
+   int k;
+
+   if (s < 0 || !dce->have[s])
+      return false;
+   jpeg_bits_out_put(out, dce->code[s], dce->len[s]);
+   if (s)
+      jpeg_bits_out_put(out, jpeg_bits_in_getn(in, s), s);
+   if (in->err || out->err)
+      return false;
+
+   k = 1;
+   while (k < 64) {
+      int r = jpeg_huff_decode(in, ac);
+      int run, size;
+
+      if (r < 0 || !ace->have[r])
+         return false;
+      run = r >> 4;
+      size = r & 15;
+      jpeg_bits_out_put(out, ace->code[r], ace->len[r]);
+      if (size == 0) {
+         if (run == 15) {         /* ZRL */
+            k += 16;
+            continue;
+         }
+         break;                   /* EOB */
+      }
+      k += run;
+      if (k > 63)
+         return false;
+      jpeg_bits_out_put(out, jpeg_bits_in_getn(in, size), size);
+      if (in->err || out->err)
+         return false;
+      k += 1;
+   }
+   return !in->err && !out->err;
+}
+
+/* 把 ECS 重排成“每行 MCU 数 = ceil(w/128)*8”的码流。成功返回 malloc 的缓冲
+ * （调用方负责 free）并写 *out_len；不需要或失败返回 NULL。 */
+static uint8_t *
+jpeg_pad_ecs(struct mwv207_jpeg_desc *d, const uint8_t *ecs, uint32_t ecs_len,
+             uint32_t *out_len)
+{
+   struct jpeg_bits_in in = { .p = ecs, .end = ecs + ecs_len };
+   struct jpeg_bits_out out = { 0 };
+   struct jpeg_vlc dcl[4], acl[4];
+   struct jpeg_vlc_enc dce[4], ace[4];
+   uint32_t w = d->width, h = d->height;
+   uint32_t hmax = 1, vmax = 1, mcux, mcuy, cols_h, pad, per_col, i;
+   uint32_t zero_bits = 0;
+
+   /* 带重启间隔（DRI）的码流这里不做：RSTn 标记按字节对齐，补零会让它错位，
+    * 需要另写一套“按重启段补”的逻辑。这种图交给上层拒绝、回落软解。 */
+   if (d->num_components < 1 || d->num_components > 3 || d->restart_interval != 0)
+      return NULL;
+   for (i = 0; i < d->num_components; i++) {
+      if (d->comp[i].hs < 1 || d->comp[i].vs < 1 ||
+          d->comp[i].hs > 4 || d->comp[i].vs > 4)
+         return NULL;
+      if (d->comp[i].hs > hmax) hmax = d->comp[i].hs;
+      if (d->comp[i].vs > vmax) vmax = d->comp[i].vs;
+   }
+   /* 硬件的一个“列组”是 128 个亮度像素 = 128/(8*hmax) 个 MCU 列。 */
+   if (128 % (8 * hmax) != 0)
+      return NULL;
+   per_col = 128 / (8 * hmax);
+   mcux = (w + 8 * hmax - 1) / (8 * hmax);
+   mcuy = (h + 8 * vmax - 1) / (8 * vmax);
+   cols_h = ((w + 127) / 128) * per_col;
+   if (cols_h <= mcux)
+      return NULL;
+   pad = cols_h - mcux;
+
+   for (i = 0; i < d->num_components; i++) {
+      uint32_t ds = MIN2(d->dc_sel[i], 1u), as = MIN2(d->ac_sel[i], 1u);
+      if (!d->hload[ds] || !d->hload[as])
+         return NULL;
+      jpeg_vlc_build_dec(&dcl[i], d->dc_cnt[ds], d->dc_val[ds]);
+      jpeg_vlc_build_dec(&acl[i], d->ac_cnt[as], d->ac_val[as]);
+      jpeg_vlc_build_enc(&dce[i], d->dc_cnt[ds], d->dc_val[ds]);
+      jpeg_vlc_build_enc(&ace[i], d->ac_cnt[as], d->ac_val[as]);
+   }
+
+   /* 一个全零 MCU 的位数：每个块 DC 类别 0 + EOB */
+   for (i = 0; i < d->num_components; i++) {
+      int blocks = d->comp[i].hs * d->comp[i].vs;
+
+      if (!dce[i].have[0] || !ace[i].have[0x00])
+         return NULL;
+      zero_bits += (uint32_t)blocks * (dce[i].len[0] + ace[i].len[0x00]);
+   }
+
+   /* 上界：ECS 原长 + 每行补的零 MCU + 余量 */
+   out.cap = (size_t)ecs_len + (size_t)mcuy * pad * (zero_bits + 7) / 8 + 64;
+   out.buf = malloc(out.cap);
+   if (!out.buf)
+      return NULL;
+
+   for (uint32_t y = 0; y < mcuy; y++) {
+      for (uint32_t x = 0; x < mcux; x++) {
+         /* MCU 内块顺序：按分量顺序，每分量 hs*vs 块 */
+         for (i = 0; i < d->num_components && !in.err; i++) {
+            int blocks = d->comp[i].hs * d->comp[i].vs;
+
+            for (int b = 0; b < blocks; b++) {
+               if (!jpeg_reemit_block(&in, &out, &dcl[i], &dce[i],
+                                      &acl[i], &ace[i]))
+                  goto fail;
+            }
+         }
+      }
+      /* 行尾补零 MCU */
+      for (uint32_t p = 0; p < pad; p++) {
+         for (i = 0; i < d->num_components; i++) {
+            int blocks = d->comp[i].hs * d->comp[i].vs;
+
+            for (int b = 0; b < blocks; b++) {
+               jpeg_bits_out_put(&out, dce[i].code[0], dce[i].len[0]);
+               jpeg_bits_out_put(&out, ace[i].code[0x00], ace[i].len[0x00]);
+            }
+         }
+      }
+   }
+   jpeg_bits_out_flush(&out);
+   /* 末尾补 EOI（FF D9）。一定要补：ECS 后面接的是驱动 memset 出来的零，
+    * 而“全零比特”在 Huffman 里是合法码字（DC 类别 0 + EOB），解码器会把
+    * 这些填充零当成无穷多个黑块继续解下去，最后几块会落回本行尾部，把
+    * 最后一行右侧几个真实 MCU 覆盖成黑色（448 的 24..27、720 的 44 号 MCU
+    * 就是这么黑的，MAE 只有 1.x 所以一开始没发现，靠逐 16x16 单元统计才暴露）。
+    * 补上 EOI 后解码器在第一个标记处停下，实测 448 尾部差异归零。
+    * 这个标记不做 00 转义：它本身就是 marker，靠 out.buf 直写。 */
+   if (!out.err && out.len + 2 <= out.cap) {
+      out.buf[out.len++] = 0xff;
+      out.buf[out.len++] = 0xd9;
+   }
+   if (out.err) {
+      free(out.buf);
+      return NULL;
+   }
+   *out_len = (uint32_t)out.len;
+   return out.buf;
+fail:
+   free(out.buf);
+   return NULL;
+}
+
 /* 厂商实测的 JPEG 寄存器序列（tools/vendor-capture/vendor-jpeg-regs.txt，
  * 在 jmgpu KMD 的 dec_write_reg 上用 kprobe 抓的 1920x1080 单帧）。
  * 与 H.264/VP9 的差别：
@@ -363,7 +695,35 @@ jpeg_program_vendor(struct mwv207_video_decoder *decoder,
    if (!out_y_stride) out_y_stride = w;
    reg_buf->set_reg(reg_buf, JMDEC_PP_OUT_Y_STRIDE, out_y_stride);
    reg_buf->set_reg(reg_buf, JMDEC_PP_OUT_C_STRIDE, out_y_stride);
-   reg_buf->set_reg(reg_buf, JMDEC_PP_IN_WIDTH_U, ppdup ? w / 2 : w);
+   /* FIX(jm9100-oss): 解码器内部按 ceil(w/128)*128 行进（PIC_MB_WIDTH 的
+    * 单位是 128 像素），PPU 若按 w 取输入行宽，行推进就和解码器不一致：
+    * 第一行对、之后整体斜移。MWV207_JPEG_PPINPAD 可现场 A/B：
+    *   未设/0 -> 老行为（IN_WIDTH = w）
+    *   1       -> IN_WIDTH = ceil(w/128)*128
+    *   N       -> IN_WIDTH = N（手工试别的值） */
+   uint32_t in_w = ppdup ? w / 2 : w;
+   if (getenv("MWV207_JPEG_PPINPAD")) {
+      int v = atoi(getenv("MWV207_JPEG_PPINPAD"));
+      uint32_t pad = (w + 127) / 128 * 128;
+      if (ppdup) pad /= 2;
+      in_w = v > 1 ? (uint32_t)v : (v ? pad : in_w);
+   }
+   reg_buf->set_reg(reg_buf, JMDEC_PP_IN_WIDTH_U, in_w);
+   /* FIX(jm9100-oss): 解码器内部输出的行推进量。默认由 IN_WIDTH 推导，宽度
+    * 不是 128 对齐时会和解码器实际写的 MCU 列数（ceil(w/128)*8 列）不一致，
+    * 表现为第一行对、之后整体斜移。MWV207_JPEG_PPSTRIDE 直接指定 Y 行跨度，
+    * C 跨度默认取其一半（可用 MWV207_JPEG_PPSTRIDE_C 覆盖）。 */
+   {
+      const char *ps = getenv("MWV207_JPEG_PPSTRIDE");
+      if (ps) {
+         uint32_t ys = atoi(ps);
+         const char *pc = getenv("MWV207_JPEG_PPSTRIDE_C");
+         uint32_t cs = pc ? (uint32_t)atoi(pc) : ys / 2;
+         reg_buf->set_reg(reg_buf, JMDEC_PP_IN_Y_STRIDE, ys);
+         reg_buf->set_reg(reg_buf, JMDEC_PP_IN_C_STRIDE, cs);
+         fprintf(stderr, "[JPG] pp_in_stride Y=%u C=%u\n", ys, cs);
+      }
+   }
    reg_buf->set_reg(reg_buf, JMDEC_PP_IN_HEIGHT_U, ppdup ? h / 2 : h);
    reg_buf->set_reg(reg_buf, JMDEC_PP_OUT_WIDTH_U, w);
    reg_buf->set_reg(reg_buf, JMDEC_PP_OUT_HEIGHT_U, h);
@@ -457,6 +817,50 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
    } else {
       ecs_len = decoder->bs_size - d->ecs_offset;
    }
+
+   /* FIX(jm9100-oss): 宽度不是 128 像素粒度时，把 ECS 重排成硬件期望的
+    * ceil(w/128)*8 列（每行末尾补全零 MCU）。前提是输出面的 Y stride 已经
+    * 覆盖补出来的宽度，否则多出来的列会写越行尾到下一行 —— 这时宁可不补，
+    * 让上层（VA 前端）拒绝掉这个尺寸、回落软件解码。 */
+   uint8_t *pad_buf = NULL;
+   uint32_t pad_len = 0;
+   if (!whole) {
+      uint32_t hmax = 1, per_col = 8, mcux, cols_h, cols_px, out_y_stride;
+      unsigned i;
+
+      for (i = 0; i < d->num_components; i++)
+         if (d->comp[i].hs > hmax)
+            hmax = d->comp[i].hs;
+      if (128 % (8 * hmax) == 0)
+         per_col = 128 / (8 * hmax);
+      mcux = (width + 8 * hmax - 1) / (8 * hmax);
+      cols_h = ((width + 127) / 128) * per_col;
+      cols_px = ((width + 127) / 128) * 128;
+      /* 目标面的真实行宽（与 jpeg_program_vendor 里 PP_OUT_Y_STRIDE 同源） */
+      out_y_stride = out_buf->resources[0] ?
+         mwv207_resource(out_buf->resources[0])->level_infos[0].stride : 0;
+
+      if (cols_h > mcux) {
+         /* 非 128 对齐宽度：必须补零，否则硬件会按 ceil(w/128)*8 列去扫，
+          * 第一行之后整体错行（可能还触发 STRM_CORRUPTED + TDR）。 */
+         if (!debug_get_bool_option("MWV207_JPEG_NOPAD", false) &&
+             out_y_stride >= cols_px) {
+            pad_buf = jpeg_pad_ecs(d, base + d->ecs_offset, ecs_len, &pad_len);
+            if (pad_buf)
+               ecs_len = pad_len;
+         }
+         if (!pad_buf) {
+            /* 补不了（带重启间隔/图文四/灰度等，或输出面 stride 不够）：
+             * 干净地丢帧，让上层看到解码错误，而不是解出一张错位图。 */
+            debug_printf("mwv207: JPEG %ux%u 需要补零 MCU 但不受支持"
+                         "（stride %u 需 >= %u），丢帧\n",
+                         width, height, out_y_stride, cols_px);
+            reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+            decoder->frame_skipped = true;
+            return;
+         }
+      }
+   }
    /* MWV207_JPEG_VRAM=1：厂商把 stream/qtable 放在板上显存（低地址 0x0ce23000/
     * 0x00d24000），先用 VRAM 放置排除"JPEG 的 AXI 只读显存"这个可能。 */
    unsigned stream_usage = debug_get_bool_option("MWV207_JPEG_VRAM", false) ?
@@ -473,7 +877,10 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
                                                 stream_need, stream_usage);
       st->stream_size = stream_need;
    }
-   memcpy(st->stream->virtual_addr, base + (whole ? 0 : d->ecs_offset), ecs_len);
+   memcpy(st->stream->virtual_addr,
+          pad_buf ? pad_buf : (base + (whole ? 0 : d->ecs_offset)), ecs_len);
+   free(pad_buf);
+   pad_buf = NULL;
    memset((char *)st->stream->virtual_addr + ecs_len, 0,
           st->stream_size - ecs_len);
    __builtin___clear_cache((char *)st->stream->virtual_addr,

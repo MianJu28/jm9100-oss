@@ -53,34 +53,33 @@ verify_links() {
    info "构建路径校验通过（含 FIX 标记的文件: $n）"
 }
 
-# Mesa 前端（非 drivers/mwv207）的补丁不在本仓库树里，只能靠 patch 落到
-# ref/oh-mesa 那棵被 .gitignore 掉的上游树上。这里按 marker 判断是否已打，
-# 避免重复 patch 变成 "Reversed (or previously applied) patch detected"。
-# 目前只有一支：VA-API 在 vaCreateContext 阶段拒绝 MCU 列数不满足 8 对齐的
-# JPEG 宽度（见 patches/mesa/0001-va-jpeg-width-reject.patch、docs §11.42）。
-ensure_mesa_patches() {
-   local marker='FIX(jm9100-oss): MWV207 的 JPEG 硬解只认'
+# 曾经这里要打一支 Mesa 前端补丁：VA 在 vaCreateContext 阶段拒绝 MCU 列数不
+# 满足 8 对齐的 JPEG 宽度（docs §11.42）。驱动侧改成"码流补零 MCU"后
+# （docs §11.43），前端不需要任何改动 —— 反过来，残留的拒绝会让新能力永远
+# 用不上（非对齐宽度根本到不了驱动）。所以这里做反向检查：谁把旧补丁又打
+# 回去，构建直接报错。
+verify_va_frontend_clean() {
    local f="$MESA/src/gallium/frontends/va/context.c"
    [ -f "$f" ] || die "找不到 VA 前端源码: $f"
-   if grep -qF "$marker" "$f"; then
-      info "Mesa 前端补丁已在（VA JPEG 宽度拒绝）"
-      return 0
+   if grep -qF "MWV207 的 JPEG 硬解只认" "$f"; then
+      die "ref/oh-mesa 的 VA 前端还留着旧的 JPEG 宽度拒绝（docs §11.43 已撤销）: 先 cd $MESA && git checkout -- src/gallium/frontends/va/context.c"
    fi
-   local p="$W/patches/mesa/0001-va-jpeg-width-reject.patch"
-   [ -f "$p" ] || die "找不到补丁: $p"
-   ( cd "$MESA" && patch -p1 < "$p" ) || die "打 Mesa 前端补丁失败: $p"
-   grep -qF "$marker" "$f" || die "补丁打完后仍看不到 FIX 标记，patch 可能静默失败"
-   info "已打 Mesa 前端补丁: VA JPEG 宽度拒绝"
+   info "VA 前端无残留改动（JPEG 宽度拒绝已撤销）"
 }
 
 cmd=${1:-build}
 case "$cmd" in
    relink)  relink; verify_links ;;
-   check)   verify_links; ensure_mesa_patches ;;
+   check)   verify_links; verify_va_frontend_clean ;;
    build)
-      relink; verify_links; ensure_mesa_patches
+      relink; verify_links; verify_va_frontend_clean
       [ -d "$BUILD" ] || die "构建目录不存在: $BUILD（先按 docs/api/00-ARCHITECTURE.md 配置 meson）"
-      ninja -C "$BUILD"
+      # ninja 要跑两遍：build.ninja 里 git_sha1.h 是“每次构建都可能重新生成”
+      # 的自定义命令（版本戳），而 ninja 1.12 在这一条边上会跑完它就返回 0 ——
+      # 后面真正该重编的 60 多条边一条都不跑，改动静默失联（曾被这个坑误导，
+      # 以为驱动代码没生效）。第二遍必然干净，且干净时几乎不耗时。
+      ninja -C "$BUILD" || die "ninja 失败"
+      ninja -C "$BUILD" || die "ninja 失败（第二遍）"
       info "产物: $BUILD/src/gallium/targets/dri/libmwv207_dri.so"
       ;;
    sim)

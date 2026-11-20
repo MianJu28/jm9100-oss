@@ -26,6 +26,7 @@
 */
 
 #include <assert.h>
+#include <stdlib.h>
 
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -383,8 +384,16 @@ mwv207_video_buffer_create(struct pipe_context *pipe,
       pipe->screen, tmpl->buffer_format, resource_formats);
 
    templat = *tmpl;
+   /* FIX(jm9100-oss): JPEG 硬解的列宽粒度是 128 像素。宽度不是 128 对齐的
+    * JPEG 只要在码流里把每行补零 MCU 补到 ceil(w/128)*8 列（见
+    * mwv207_dec_jpeg.c 的 jpeg_pad_ecs），解码器就能正确解出图像；但补出来
+    * 的那几列要求输出面的 stride >= ceil(w/128)*128，否则会越过行尾写到下一
+    * 行，第一行之后整体错行。所以视频缓冲一律按 128 对齐（多花的只是每行
+    * 最多 127 个像素的填充）。MWV207_VIDEO_BUF_ALIGN64=1 可退回旧的 64 对齐。 */
    templat.width = pot_buffers ? util_next_power_of_two(tmpl->width)
-                               : align(tmpl->width, MWV207_MACROBLOCK_WIDTH);
+                               : align(tmpl->width,
+                                       getenv("MWV207_VIDEO_BUF_ALIGN64") ? MWV207_MACROBLOCK_WIDTH
+                                                                          : 128u);
    templat.height = pot_buffers ? util_next_power_of_two(tmpl->height)
                                 : align(tmpl->height, MWV207_MACROBLOCK_HEIGHT);
 

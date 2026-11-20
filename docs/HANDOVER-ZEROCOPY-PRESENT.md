@@ -3037,6 +3037,11 @@ BGRA 读取格式与内部格式一致，能直接命中 memcpy；RGBA 还要走
 Mesa 的 map/unmap 开销上。再往下要动 Mesa 的 renderbuffer map 路径，收益递减。
 
 
+> **已被 §11.43 取代（2026-11-20 晚）**：下面这套“前端拒绝 + 回落软解”只是绕开边界，
+> 真正跨过去的是 §11.43 的“按 MCU 行补零 + 目标面 128 对齐”，任意宽度现在都由硬件解出，
+> 本节的 VA 前端拒绝代码与补丁已经撤销（`patches/mesa/` 目录都删了）。
+> 本节保留，因为“硬件按 128 像素粒度数 MCU 列”这条边界证据和排查方法仍然有效。
+
 ### 11.42 JPEG 硬解宽度边界：在 vaCreateContext 阶段拒绝，交回软件解码（2026-11-20）
 
 **11.42.1 边界：硬件按 128 像素粒度数 MCU 列**
@@ -3159,3 +3164,143 @@ if (config->profile == PIPE_VIDEO_PROFILE_JPEG_BASELINE &&
 | `ffplay` | — | — | 本机 ffplay 没编入 `-hwaccel`（`Failed to set value "vaapi" for option "hwaccel": Option not found`），无法验证 |
 | `mpv` | 软解 | 软解 | `[vd] Not trying to use hardware decoding: codec mjpeg is not on whitelist.`；即使加 `--hwdec-codecs=all`，320/1920 仍 `[vd] Using software decoding.` ⇒ mpv 对 JPEG 根本不走硬解，不存在坏图风险 |
 | GStreamer `vaapijpegdec` | 无结论 | 无结论 | 本机该元素输出为空、rc 不稳定（另打印 `mwv207: 私有 ioctl 被拒(EACCES)，已改用 render 节点`），不足以作结论；同机 `vajpegdec` 在 320 上报 `not-negotiated` |
+
+### 11.43 JPEG 硬解宽度边界：按 MCU 行补零，任意宽度都真硬解（2026-11-20）
+
+**11.43.1 结论先行**
+
+§11.42 把非 128 对齐的宽度在 VA 前端拒掉、让应用回落软解，属于“绕开边界”。
+本节是真正跨过去：驱动在把 ECS 交给硬件之前，**在每个 MCU 行末尾补若干个全零 MCU**，
+并把目标面宽度按 128 像素对齐，于是 `ceil(w/16)` 列的码流被喂成硬件期望的
+`ceil(w/128)*8` 列。§11.42 的 VA 前端拒绝随之撤销，任意宽度都由硬件解出。
+`tests/jpeg-width/check.sh` 16 个宽度（128…1920，含 320/352/448/480/608/645/720/1366/1600）
+全部 PASS，对全范围参考 PSNR 67–74 dB。
+
+**11.43.2 机理：两个条件缺一不可**
+
+1. **码流列数**要等于 `cols_h = ceil(w/128)*8`（4:2:0 时 MCU 16×16，每个 128 像素块是 8 列）。
+   每行末尾补 `pad = cols_h − ceil(w/16)` 个“全零 MCU”（DC 差分 0 + EOB）。
+2. **目标面行跨度（Y stride）**必须 ≥ `cols_px = ceil(w/128)*128`。
+   `mwv207_video_buffer_create()` 的 `templat.width` 由 `align(width, 64)` 改为
+   `align(width, 128)`（`MWV207_VIDEO_BUF_ALIGN64=1` 可退回旧行为）。
+   stride 不够时硬件按自己的列数走行，第一行之后整体斜移 —— 这正是曾经
+   “320 补零后仍然坏（MAE 103）”的原因：当时补了码流但表面还是 `align(320,64) = 320`。
+
+只满足 1 不满足 2 ⇒ 每行错位；只满足 2 不满足 1 ⇒ 硬件读完一行末尾会继续读下一行数据
+（旧行为：`JMDEC_DEC_STRM_CORRUPTED` + 2 s TDR，或者“第 0 行对、其余错位”的图）。
+
+**11.43.3 实现：`jpeg_pad_ecs()`（`mwv207_dec_jpeg.c`）**
+
+放在 `jpeg_write_vlc_lengths()` 之后、厂商寄存器序列之前，约 330 行，自包含：
+
+- 比特输入 `struct jpeg_bits_in`：遇 `FF 00` 还原转义，遇其它 `FFxx` 标记即截断；
+- 比特输出 `struct jpeg_bits_out`：写 `FF` 自动补 `00`，`flush` 用 1 补到字节边界；
+- VLC：`jpeg_vlc_build_dec()`（mincode/maxcode/valptr）+ `jpeg_vlc_build_enc()`（have/len/code）
+  都从**文件自带的 DHT** 构建，不假设标准表（1920 的自定义表也能解）；
+- `jpeg_reemit_block()`：DC 符号 + 附加位，AC 循环里 `size==0 && run==15` 是 ZRL（`k+=16`），
+  `size==0 && run<15` 是 EOB；`k==64` 时块自然结束而**没有** EOB 码字
+  （高码率图常见，早期自写解码器就是死等 EOB 才错位）；
+- 支持范围：3 分量 4:2:0（`hmax=2`）、`restart_interval == 0`、`128 % (8*hmax) == 0`。
+  不满足就返回 `NULL`，上层干净丢帧。
+
+缓冲区上界 `ecs_len + mcuy*pad*(zero_bits+7)/8 + 64`，`pad == 0` 时（对齐宽度）完全不碰码流。
+
+**11.43.4 关键坑：ECS 末尾必须补 EOI（`FF D9`）**
+
+补零版码流没有 EOI 标记，`mwv207_dec_jpeg_set_regs()` 在 ECS 之后 memset 的是**零**，
+而“全零比特”在 Huffman 里是合法码字（DC 类别 0 + EOB），于是解码器把填充零当成
+无穷多个黑块一直解下去，最后几块回卷覆盖到本行尾部 —— 症状是
+**最后一行右侧 `pad` 个真实 MCU 变黑**。这坑极难发现，因为它只影响 16×16 的几块：
+
+- 整幅 MAE 只有 1.2–1.9（黑块占 172800 像素里的 256 个），最小平移搜索还是 (0,0)；
+- 但 PSNR 只有 22–34 dB（448 = 26.19、720 = 32.62），一眼能看出不对；
+- 定位手段：按 **16×16 单元统计差异**（不是整幅 MAE），立刻暴露出
+  “最后一行、列号从 `cols_h − 2·pad` 起、黑色”的规律。
+
+修法是在 `jpeg_pad_ecs()` 末尾直写两个字节 `FF D9`（marker 不做 00 转义），
+并把它算进 `ecs_len`（`JMDEC_STREAM_LEN`）。实测 448 最后一行差异立刻归零，
+且可重复（连跑 8 次一致）。排障期间临时加的 `MWV207_JPEG_PADDUMP`（驱动写出补零后的
+ECS）、`MWV207_JPEG_PADFILE`（驱动改读外部 ECS）两个钩子用来做 A/B：驱动产出的
+补零码流与 Python 原型 `jp9100-oss-work/jpegpad/jpeg_pad.py --cols=N` 的输出**逐字节相同**，
+所以问题不在 C 补零逻辑，而在“码流结束语”——最终定位靠的就是这条。
+
+顺带排除的假设（都无效）：把行尾补到字节对齐（`--rowalign`，第 1 行之后整体崩，
+说明硬件不按行重新对齐比特）、在末尾追加更多零 MCU（48 个能碰巧变好、32 个更坏，
+非单调，本质是“黑块被推到哪里的伪影”）、改 `JMDEC_PIC_MB_HEIGHT_P` /
+`JMDEC_PJPEG_FILDOWN_E`（对尾部黑块毫无影响）。
+
+**11.43.5 验证：`tests/jpeg-width/check.sh`（16 个宽度，7.7 s）**
+
+每个宽度都断言三件事：① 必须走硬解（输出里不能出现 `resolution not supported`）；
+② 硬解对全范围 NV12 参考 PSNR ≥ 55；③ `MWV207_JPEG_NOPAD=1` 时非对齐宽度必须
+干净失败（0 字节 + `Failed to sync surface`）。
+
+| w | 流列 | 补零列 | PSNR | 结果 |
+|---|---|---|---|---|
+| 128 | 8 | 0 | 67.28 | ok |
+| 256 | 16 | 0 | 69.59 | ok |
+| 320 | 20 | 4 | 69.36 | ok, nopad 干净失败 |
+| 352 | 22 | 2 | 70.71 | ok, nopad 干净失败 |
+| 370 | 24 | 0 | 68.97 | ok |
+| 384 | 24 | 0 | 69.66 | ok |
+| 448 | 28 | 4 | 70.48 | ok, nopad 干净失败 |
+| 480 | 30 | 2 | 71.34 | ok, nopad 干净失败 |
+| 500 | 32 | 0 | 71.30 | ok |
+| 608 | 38 | 2 | 71.04 | ok, nopad 干净失败 |
+| 645 | 41 | 7 | 72.55 | ok, nopad 干净失败 |
+| 720 | 45 | 3 | 73.02 | ok, nopad 干净失败 |
+| 768 | 48 | 0 | 71.79 | ok |
+| 1366 | 86 | 2 | 73.42 | ok, nopad 干净失败 |
+| 1600 | 100 | 4 | 73.13 | ok, nopad 干净失败 |
+| 1920 | 120 | 0 | 74.17 | ok |
+
+- 补零宽度与原对齐宽度的 PSNR 同一区间（67–74 dB），差异只有 swscale/色度上采样的噪声；
+  与旧结论“非对齐宽度 7–8 dB / TDR”对比，等于把这块能力补全。
+- 回归：VP9（`~/vp9-assets/cb.ivf`）软/硬 md5 逐字节相同（`b8c26dfb…`）；
+  H.264（`/tmp/t264.mp4`）软/硬也相同（`440bd158…`）；
+  128 对齐的 JPEG（256/384/500/768/1920）PSNR 与 §11.42 完全一致；
+  `MWV207_VIDEO_BUF_ALIGN64=1` 下 H.264 输出与默认逐字节相同 ⇒ 表面 128 对齐对
+  非 JPEG 路径没有行为差。
+- `vainfo` 仍列 8 个 VLD profile（含 `VAProfileJPEGBaseline`）。
+
+**11.43.6 代价：补零是 CPU 侧的重编码，非对齐宽度当前比软解更费 CPU**
+
+补零要把整帧 ECS 解一遍 Huffman 再按新列数重新序列化，200 帧 `-loop 1`（1080p / 1366 /
+720 三张图，`ffmpeg -benchmark`，utime）：
+
+| 图 | 软解 utime | 硬解 utime（含 hwdownload） | 硬解 utime（`-hwaccel_output_format vaapi`，纯解码） |
+|---|---|---|---|
+| 1920×1080（不补零） | 0.915 s | 0.268 s | 0.090 s |
+| 1366×768（补 2 列） | 0.500 s | 1.027 s | 0.864 s |
+| 720×240（补 3 列） | 0.093 s | 0.256 s | 0.203 s |
+
+即 1366 宽每帧 CPU 从软解的 2.5 ms 涨到硬解路的 4.3–5.1 ms；而 128 对齐的 1080p 硬解
+只要 0.45 ms/帧。所以**功能是补齐了，性能上非对齐宽度暂不划算**。可优化的地方很清楚
+（尚未做）：9-bit 查表、逐帧缓存“同一张图只补一次”（看图/幻灯片场景命中率极高）、
+只拷贝比特区间而不是整帧重编码、多线程。真要做流式非对齐 JPEG（例如逐帧不同的
+MJPEG 摄像头）需要先把这几项做掉。
+
+**11.43.7 边界与开关**
+
+- 只支持 3 分量 4:2:0 baseline/扩展（SOF0/SOF1）。带重启间隔（DRI≠0）的码流故意不补：
+  RSTn 是字节对齐的，插零会让后续行全部错位 —— 这种图走干净失败（丢帧），不改图。
+  灰度/4:2:2/4:4:4 同理。
+- 目标面 stride < `ceil(w/128)*128` 时（例如上层用 `MWV207_VIDEO_BUF_ALIGN64=1`）
+  也干净失败：`reg_buf->set_reg(JMDEC_DEC_E, 0)` + `frame_skipped = true`，
+  ffmpeg 报 `Failed to sync surface`，不会出错图、不会 TDR。
+- 环境开关：`MWV207_JPEG_NOPAD=1`（关补零，用于回归/复现坏图）、
+  `MWV207_VIDEO_BUF_ALIGN64=1`（表面退回 64 对齐）。两者都关时行为=旧版本。
+- 非 vendor 旧路径（`MWV207_JPEG_VENDOR=0`）不做补零，仍是 §11.42 之前的状态。
+- Mesa 侧：`ref/oh-mesa` 的 `src/gallium/frontends/va/context.c` 已恢复成上游原样
+  （撤销 §11.42 的拒绝），`patches/mesa/0001-va-jpeg-width-reject.patch` 已删除；
+  `tools/build-umd.sh` 的 `ensure_mesa_patches()` 换成 `verify_va_frontend_clean()`——
+  发现 marker 残留直接 die，避免“补丁没撤干净、代码却以为能硬解”的错配。
+
+**11.43.8 构建踩坑（会静默出旧库）**
+
+`ninja` 1.12.1 在 `build-full` 里有时**只跑第一条边就 rc=0 返回**（那条边是
+`git_sha1_gen.py` 生成版本戳），后面 60 多条边一条不跑，于是改了源码、库没变，
+排查时极易误判“改动无效”。`tools/build-umd.sh` 现在**连跑两遍** `ninja`
+（第二遍干净、几乎不耗时），并且 `strings` 查不到自己新加的字符串时不要怀疑代码没进库
+（`debug_printf` 可能被编译掉）。强迫重建：`rm -f src/gallium/drivers/mwv207/libmwv207.a.p/*.o
+src/gallium/drivers/mwv207/libmwv207.a` 再 `ninja`。
