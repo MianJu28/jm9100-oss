@@ -24,6 +24,19 @@
 #include "mwv207_bo.h"
 #include "mwv207_ttm.h"
 
+/* FIX(jm9100-oss): PureLive 交互(proactive)分流阈值。
+ * 本机 DMA32 zone 不存在、GPU 只有 32 位 PTE、无 IOMMU, GTT(TT) 物理
+ * 硬顶 ~1.8GB。TT 填满后每次新分配都先撞 TT, TTM 用 GFP_DMA 在
+ * ZONE_DMA 见底时 direct reclaim 自旋 -> 交互卡顿(打开设置页卡死)。
+ * VRAM 是独立 ~2GB 池。TT 用量超过该阈值(MiB)时, 新 GTT BO 直接把
+ * VRAM 放进 placement(TTM 优先落 VRAM), 不再先撞 TT。
+ * 0 = 关闭 proactive, 退回旧的 "失败后 spill" 行为。
+ * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=600 */
+static unsigned int gtt_spill_mb = 1200;
+module_param(gtt_spill_mb, uint, 0644);
+MODULE_PARM_DESC(gtt_spill_mb,
+		"TT(GTT) usage in MiB above which new GTT BOs prefer VRAM (0=disable)");
+
 static vm_fault_t mwv207_gem_fault(struct vm_fault *vmf)
 {
 	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
@@ -95,6 +108,27 @@ static int mwv207_gem_create(struct mwv207_device *jdev,
 {
 	struct mwv207_bo *jbo;
 	int ret;
+	bool proactive_vram = false;
+	/* FIX(jm9100-oss): proactive 分流 —— TT 高水位时让新 GTT BO 直接
+	 * 优先 VRAM, 避免先撞满的 TT 触发 GFP_DMA direct reclaim 自旋。
+	 * 读 TT usage 的方式与 mem_info_gtt_used_show() 一致(注意 6.6 的
+	 * ttm_resource_manager_usage() 返回字节数, 不要乘 PAGE_SIZE)。 */
+	if (gtt_spill_mb) {
+		struct ttm_resource_manager *tt_man =
+			ttm_manager_type(&jdev->bdev, TTM_PL_TT);
+		u64 tt_used = tt_man ? ttm_resource_manager_usage(tt_man) : 0;
+		if (tt_used > (u64)gtt_spill_mb * 1024 * 1024 &&
+		    (preferred_domain & 0x4)) {
+			/* 把 VRAM 加入 placement: placement_from_domain() 按
+			 * VRAM->TT->SYSTEM 顺序填充, TTM 优先落 VRAM。
+			 * 置 bit0(CPU_ACCESS) 把 VRAM lpfn 限到 visible_vram_size,
+			 * 保证落在 BAR2 的 CPU 可见窗口, io_mem_reserve 才允许
+			 * mmap; 超出可见窗口的 BO 由 fault 时的滑动窗口处理。*/
+			preferred_domain |= 0x2;
+			flags |= (1 << 0);
+			proactive_vram = true;
+		}
+	}
 	/* FIX(jm9100-oss): PureLive 长跑时把 GTT(TT)/DMA32 页池填到 ~1.8GB
 	 * 物理上限(dma_mask=32、无 IOMMU、DMA32 zone 不存在,bare metal 只有
 	 * 低 2GB 可寻址 RAM), SYSTEM(0x1) 兜底同源无效, 提高
@@ -117,8 +151,10 @@ retry:
 			 * VRAM-only(0x2)。PureLive 崩溃的 BO 是 GTT(0x4),
 			 * 第一次带 CPU_ACCESS 失败、清 flag 再试仍失败, 就直接
 			 * 把 -ENOMEM 返回给用户态, 没有最后一道兜底。*/
-			/* 1) 先清 CPU_ACCESS flag 重试一次(原逻辑) */
-			if ((flags & (1<<0)) && !cpu_flag_cleared) {
+			/* 1) 先清 CPU_ACCESS flag 重试一次(原逻辑)。
+			 * proactive 已置 bit0 是为了把 VRAM lpfn 限到可见窗口,
+			 * 这里不能清掉, 否则 BO 落到 BAR2 外 mmap 会 -EINVAL。*/
+			if ((flags & (1<<0)) && !cpu_flag_cleared && !proactive_vram) {
 				flags &= ~(1<<0);
 				cpu_flag_cleared = true;
 				goto retry;
