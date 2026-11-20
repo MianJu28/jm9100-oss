@@ -93,7 +93,7 @@ modinfo /lib/modules/…/updates/dkms/…    -> srcversion 0EFB7F4433EA5311B08E8
 | 5 | KMD | 只剩 N10（决定只文档化） | K9-① 已核实为与厂商一致（非缺陷）；N10 改为只记录 | 本文 §2.3 |
 | 6 | 切换脚本 | **vendor 态端到端已实跑（2026-11-13）** | 两次切栈（`stack vendor` 跑 `tools/perf-suite.sh vendor` 与 kprobe 抓寄存器、`stack oss` 切回）均成功，`/run/mwv207-stack-result` 与 `lsmod` 正确；热切换仍不可行（模块 refcnt 恒 2），脚本会自动走重启释放 | `switch-mwv207.sh` / §5 |
 | 7 | 打包 | **DKMS 一致性警告（2026-11-13 已修）** | 根因是 `kmd stage` 只覆盖 `/lib/modules/$KVER/updates/dkms/mwv207.ko`，而 `dkms status` 拿它和 `/var/lib/dkms/mwv207-oss/1.0.0/$KVER/$arch/module/mwv207.ko` 比较。现在 `kmd_place_module()` 会把同一份字节同步写进 DKMS 构建产物目录（目录不存在时跳过），status 保持干净；`tools/dkms-sync.sh` 仍可用于全量重建 | §2.1、§5 |
-| 8b | 功能/UMD | **JPEG baseline 解码：✅ 已打通（2026-11-20，`e9d5386`），仅剩宽度边界 → 已改为「非 128 像素粒度宽度回落软解」（2026-11-20，§11.42）**（本节 2026-11-13 的 `STRM_CORRUPTED` 结论已作废） | 厂商 `vainfo` 有 `VAProfileJPEGBaseline : VAEntrypointVLD` 且 `ffmpeg -hwaccel vaapi -i t1080.jpg` 成功出图（输出 limited range）；我方实现让 DEC 进 `DEC_ERROR_INT` + 2 s TDR、输出面零字节。寄存器编程细节问题，有厂商输出可做基准 | 本文 §4「JPEG baseline 解码调研」 |
+| 8b | 功能/UMD | **JPEG baseline 解码：✅ 全打通（2026-11-20，`e9d5386` + `5989957`）。宽度边界也已跨过：驱动按 MCU 行补零 MCU，任意宽度都真硬解（§11.43）**（本节 2026-11-13 的 `STRM_CORRUPTED` 结论已作废） | 厂商 `vainfo` 有 `VAProfileJPEGBaseline : VAEntrypointVLD` 且 `ffmpeg -hwaccel vaapi -i t1080.jpg` 成功出图（输出 limited range）；我方实现让 DEC 进 `DEC_ERROR_INT` + 2 s TDR、输出面零字节。寄存器编程细节问题，有厂商输出可做基准 | 本文 §4「JPEG baseline 解码调研」 |
 | 8c | 性能/UMD | **N19：client-array 的 buffer map 每 draw 强制提交+无限等待（2026-11-13 已修并随 r32 部署验证）** | 改前 VBO 0.45 µs/draw、client arrays 26–44 µs/draw；根因是 `mwv207_transfer_map()` 对 `PERSISTENT`/`UNSYNCHRONIZED` 的写映射也按 `valid_buffer_range` 相交就等待（Mesa 的 1 MB 常量环每帧换区间，恒相交）。改为 CPU 管理的映射不做等待后 **0.42 µs/draw（约 60×）**，`ubosync`/`uborace` 逐帧写读校验 PASS | 本文 §4「每 draw CPU 与 present 拷贝」 |
 | 8 | 性能 | **已量化并关闭（2026-11-13）** | buffer 改放 GTT 后 `glBufferSubData` 4 MB 0.30 ms（12.9 GB/s）、`glMapBufferRange` 读 0.33 ms；create（写入）路径本身有 `mwv207_wait_resource` 等 GPU 吃完，但 glmark2 buffer/build/jellyfish 场景 A/B 无回退（655/655、1526/1522、666/686） | 本文 §4 性能 |
 | 9 | 依赖补丁 | `loader_dri3` buffer age 恒 0 只在本地 mesa 树提交 | 未推厂商镜像；重建 mesa 时需保留 | `ref/oh-mesa` `248659c` |
@@ -1734,7 +1734,7 @@ staging BO 的页面，拿到 ECS/表的确切字节。
 -f rawvideo -pix_fmt nv12 ref.raw`。JPEG 是 `yuvj420p`（full range），默认转换会
 按 limited range 处理，PSNR 从 81 dB 掉到 28 dB，极易误判成解码错误。
 
-#### 宽度不是 128 像素粒度的图会解错（2026-11-20 处置：VA 前端拒绝，回落软解）
+#### 宽度不是 128 像素粒度的图会解错（2026-11-20 已彻底闭环：驱动按 MCU 行补零，任意宽度真硬解）
 
 硬件解码的 MCU 列数 = `ceil(w/128) × 8`，而 JPEG 流里实际 MCU 列数 = `ceil(w/16)`。
 两者不等时硬件把流读穿，报 `JMDEC_DEC_STRM_CORRUPTED`（bit1）+ 2 s TDR。
@@ -1779,6 +1779,29 @@ VAAPI 解码得到 **PSNR 35.61 dB、0 TDR** —— 证明瓶颈就是列数不�
 - 回归 `tests/jpeg-width/check.sh`（13 个宽度，6.2 s）全 PASS。
 
 详见 `docs/HANDOVER-ZEROCOPY-PRESENT.md` §11.42 与 `docs/HANDOFF-20261120.md` §三。
+
+**2026-11-20 下午：真硬解打通，上面的前端拒绝已撤销（采纳方向 ①，`5989957`）**
+
+补零做进驱动才是正确答案：`mwv207_dec_jpeg.c` 的 `jpeg_pad_ecs()` 在把 ECS 交给硬件前，
+按 **MCU 行**把每行末尾补上 `ceil(w/128)*8 − ceil(w/16)` 个全零 MCU（自带 VLC 解/编码，
+表取文件自带 DHT），同时 `mwv207_video_buffer_create()` 把视频缓冲宽度从 `align(64)`
+改成 `align(128)`（输出面 stride 必须 ≥ `ceil(w/128)*128`，否则第一行之后整体错行）。
+两个条件缺一不可：只补码流不补 stride = 错位图（MAE 103）；只补 stride 不补码流 = 读穿 + TDR。
+
+- 关键坑：补零码流末尾**必须补 EOI（`FF D9`）**。ECS 后面是驱动 memset 的零，而全零
+  比特是合法 Huffman 码字（DC 类别 0 + EOB），解码器会把填充零当成无穷多个黑块继续解，
+  最后几块回卷覆盖**最后一行右侧 `pad` 个真实 MCU**（448 的列 384..447 黑）。
+  整幅 MAE 只有 1.26、最小平移搜索还是 (0,0)，靠 **16×16 单元差异统计**才看得出来
+  （PSNR 26 dB 是唯一的全局信号）。
+- 16 个宽度（128…1920）全部硬件解码、PSNR 67–74 dB，`tests/jpeg-width/check.sh` 7.7 s 全 PASS；
+  VP9/H.264 软硬输出 md5 逐字节一致。
+- 代价：补零是 CPU 侧重编码，1366×768 每帧 CPU 从软解 2.5 ms 涨到硬解路 4.3–5.1 ms，
+  **非对齐宽度目前比软解更费 CPU**（1080p 对齐宽度仍是 0.45 ms/帧）。优化项：9-bit 查表、
+  同一张图只补一次、只拷比特区间、多线程。
+- 不支持：带重启间隔（DRI≠0）的码流（RSTn 字节对齐，插零会错位）→ 干净丢帧；
+  非 vendor 旧路径不补零。
+
+详见 `docs/HANDOVER-ZEROCOPY-PRESENT.md` §11.43。
 **仍开放（可选）**：真硬解要按 MCU 行插零 MCU（方向 ①），前置是修好自写 Huffman
 解码器——256 宽（硬件解得对的样本）在 MCU 39 分量 2 处仍 `bad huffman`，bug 未定位。
 
