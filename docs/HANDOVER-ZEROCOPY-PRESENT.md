@@ -3473,3 +3473,75 @@ CPU 跑满 io.flutter.rast、RSS 340–360MB），日志尾部固定一行
   `<6.13` 内核改 DMA mask 或调 ttm `dma32_pages_limit`／减少整屏缓冲驻留；SYSTEM 兜底
   保证不再崩，但性能可能略降（系统页需提交路径迁移）。
 - 4:4:4 / 灰度 JPEG 仍不支持（见 §11.44.5），与本问题无关。
+
+### 11.46 PureLive 复测仍崩：DMA32/TT 物理上限的定位与 VRAM spill 兜底（2026-11-20 16:5x）
+
+**11.46.1 复测现象（用户反馈文档 15:50 更新）**
+
+- §11.45 的修复确实改变了失败形态：崩溃前不再是固定 `0x780000`，出现 `0x39c620`、
+  `0x8000` 等尺寸；失败仍是 `mwv207: failed to create bo, ..., domain: 0x1` + 窗口消失。
+- 间歇性：短测能播 45s+（RSS 443–449 MB），长跑 104s 崩；三次点房间 2 存活 30s / 1 崩。
+  崩溃前兆固定为先有 `playback: recovering #1 playback_stall_timeout`。
+
+**11.46.2 根因定位：不是 BO 泄漏，是 32 位可寻址内存的物理天花板**
+
+用直接 ioctl GEM_CREATE 的探针（`/tmp/ioctl_probe`）和受监控 soak（`/tmp/soak_mon.sh`）
+得到决定性证据：
+
+| 实验 | 结果 | 结论 |
+|---|---|---|
+| 2000×7.5MB GTT 分配 + GEM_CLOSE | iter 231（≈1.73GB）失败 errno=12；之后单独分配各域全 ok | 瞬时池耗尽，非永久泄漏 |
+| HOLD 探针（只分配不 close） | 100% CPU 自旋卡在 iter 200+；kill -9 后 gtt 立即回落 | 命中 TTM reclaim 自旋 = 现场 `playback_stall_timeout` |
+| 受监控 soak：GTT 用量 | 12s 到 1.82GB 见顶，平台期到 54s，57s 崩、gtt 回落 | 高水位后新分配失败 |
+| 提高 `dma32_pages_limit` 2→4GiB | 仍在同一 ~1.82GB 见顶，仅多活 6s | 该参数无效，天花板另有所在 |
+| `/proc/zoneinfo` | DMA32 zone `spanned/present/managed/free` **全 0**；DMA zone free≈445166 页(1.74GB) | 所有 32 位可寻址 RAM 都在 ZONE_DMA，仅 1.74GB 空闲 |
+
+硬件层面的定论（读 KMD 源码 + sysfs）：
+
+- `dma_mask_bits=32`、`consistent_dma_mask_bits=32`，无 IOMMU，PCIe caps 无 DAC 64-bit
+  DMA 能力声明；2D MMU 的 PTE 是 32 位物理地址（`mwv207_pipe_2d.c`，恒等映射 VRAM）。
+- `mwv207_bo_gpu_phys()` = `tbo.resource->start << PAGE_SHIFT`，TT BO 的 GPU 地址就是
+  页帧号<<12，要求页在 32 位可寻址范围。
+- 厂商 5.10 驱动同样是 2GiB TT range manager、无 `dma_set_mask` ⇒ 这是芯片/平台设计
+  的固有限制，非 OSS 退步。GTT 硬顶约 1.8GB 无法靠软件参数抬高。
+
+**11.46.3 修复：分配失败时回收缓存 + spill 到 VRAM（提交 `477d538`）**
+
+既然 GTT 是硬顶，方案是让失败路径更稳健，而不是继续压 GTT：
+
+- UMD `winsys/mwv207/drm/mwv207_drm_bo.c`：`mwv207_drm_bo_create()` 的 GEM_CREATE
+  ioctl 原来失败即 `fprintf + FREE + NULL`。改为失败时先
+  `mwv207_clean_up_buffer_managers(ws)`（pb_slabs_reclaim + pb_cache_release_all_buffers），
+  再重试一次 ioctl，仍失败才报错返回 NULL。无条件执行（不看 `MWV207_FLAG_REUSE`），
+  因为失败的 GTT buffer 多数只带 CPU_ACCESS；该清理只释放引用计数为 0 的缓存 BO。
+- KMD `mwv207_gem.c`：`mwv207_gem_create()` 的重试状态机改成显式 stage 布尔量，
+  依次 ① 清 CPU_ACCESS flag ② 加 `TTM_PL_SYSTEM(0x1)` ③ **VRAM spill**：把
+  `TTM_PL_VRAM(0x2)` 加进 placement，同时恢复 bit0(CPU_ACCESS)，使 VRAM placement 的
+  `lpfn` 被限到 `visible_vram_size`，保证 BO 落在 BAR2 的 CPU 可见窗口内
+  （`mwv207_ttm_io_mem_reserve()` 才会允许 mmap）。VRAM 池与 DMA32 独立且几乎全空。
+  显式 stage 避免恢复 flag 后重试分支互相回跳成死循环。
+
+**11.46.4 构建与部署状态（按用户要求，KMD/UMD 都走切换脚本）**
+
+- KMD 编译通过：`mwv207.ko` srcversion `2B55D62089142527F0F4650`（vermagic
+  `6.6.159-arm64-desktop-hwe`），`./switch-mwv207.sh kmd stage` 已暂存到
+  `/lib/modules/.../updates/dkms/` 并同步 DKMS 目录、depmod。
+- initrd：`update-initramfs` 仍被 plymouth hook 段错误(139)打断（既有问题），本次
+  临时 `chmod -x` 该 hook 后重生成成功再恢复，用 `unmkinitramfs` 验证 initrd 内嵌模块
+  srcversion 确为 `2B55D62089142527F0F4650`。**当前运行模块仍是 `E1A2A90A…`，未重启未切换。**
+- UMD：`./tools/build-umd.sh` 重编通过，`make-payload.sh -v 53` 生成 `payload-53`
+  （戳 `git-b7cf4a5085`，DRI md5 `df1878c5b069…`、VA `9a393ffefe2b…`），
+  `PAYLOAD_SRC=.../payload-53 ./switch-mwv207.sh umd check` 预检全 OK。
+  sim 目录 `DISPLAY=:0 LD_LIBRARY_PATH=/tmp/mwv207-sim ... glxinfo -B` 认卡 MWV207、
+  core 4.0、戳 `git-b7cf4a5085`，无 NULL deref 崩溃。
+- **剩余需用户手动**：`sudo ./switch-mwv207.sh umd install` 部署 payload-53 + 重启；
+  重启后 `cat /sys/module/mwv207/srcversion` 应为 `2B55D62089142527F0F4650`，
+  然后跑 ≥2 分钟 PureLive soak 验证不再出现 `failed to create bo`。
+
+**11.46.5 边界与验证待办**
+
+- 这是"分配失败时的兜底"，不是消除 GTT 硬顶：应用瞬间需求只要超过约 1.8GB 的
+  32 位可寻址内存，仍会触发回收/spill；spill 到 VRAM 后 CPU 侧走 WC 映射，性能
+  可能略降。根治需 `<6.13` 内核改 DMA mask / TT range 设计或应用减少整屏 BO 驻留。
+- 尚未实机 soak 验证（需用户装 payload-53 + 重启）；本节只记录到"已编译、已暂存、
+  载荷已备、sim 正常"的程度，实机结果待补。
