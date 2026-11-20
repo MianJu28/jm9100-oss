@@ -630,6 +630,7 @@ static struct dma_fence *pipe_2d_append_fence(struct mwv207_pipe_2d *pipe)
 {
 	struct pipe_2d_fence *fence;
 	unsigned long flags;
+	u32 regno;
 
 	fence = kzalloc(sizeof(struct pipe_2d_fence), GFP_KERNEL);
 	if (!fence) {
@@ -641,27 +642,25 @@ static struct dma_fence *pipe_2d_append_fence(struct mwv207_pipe_2d *pipe)
 		       pipe->fence_ctx, ++pipe->next_fence);
 	fence->pipe = pipe;
 	fence->rpos = pipe->tail;
-	fence->sync_reg = PIPE_2D_SYNC_REG_BASE +
-			  (fence->base.seqno & (PIPE_2D_SYNC_REG_NR - 1)) * 4;
-	fence->sync_val = pipe_2d_sync_val(fence->base.seqno);
+	/*
+	 * FIX(jm9100-oss): 恢复 vendor 5.10 的完成中断门铃机制。硬件在引擎
+	 * 把 regno 写进 0x6000+regno*4 时才断言 hwirq 17；OSS 历史实现把
+	 * 0x6004+ 当私有 sync 写自定义值，硬件不认，完成中断从未触发、
+	 * fence 永不 signal、所有 2D 提交 5s 超时。链仍是 4 字（16 字节对齐），
+	 * header 跨度计算不变。
+	 */
+	regno = (pipe->next_fence & 0x1f) + 1;
 
 	spin_lock_irqsave(&pipe->fence_queue_lock, flags);
 	list_add_tail(&fence->q, &pipe->fence_queue);
 	spin_unlock_irqrestore(&pipe->fence_queue_lock, flags);
 
-	*pipe->tail++ = 0x40000000 | fence->sync_reg;
-	*pipe->tail++ = fence->sync_val;
-	/*
-	 * FIX(jm9100-oss): 2D 完成中断由引擎执行“写 0x6000”命令触发——vendor
-	 * 5.10 append_fence 链首即写 0x6000=seqno，ISR 读 0x6000 判断完成。
-	 * OSS 历史实现只写 0x6004+ 私有 sync，从不写 0x6000，硬件无从得知完成
-	 * seqno，hwirq 17 永不断言、fence 永不 signal、所有 2D 提交 5s 超时。
-	 * 这里在私有 sync 之后补一条写 0x6000 触发完成中断；放最后是为保证
-	 * ISR 进来时上面的私有 sync_val 已就位。字数不变（4 字 = 16 字节对齐），
-	 * header 跨度计算不变；fence 完成判定仍走原有私有 sync 比对。
-	 */
-	*pipe->tail++ = 0x40000000 | 0x6000;
+	*pipe->tail++ = (0x40000000 | 0x6000 | (0) << 2);
 	*pipe->tail++ = (u32)(fence->base.seqno & 0xffff);
+	*pipe->tail++ = (0x40000000 | 0x6000 | (regno) << 2);
+	*pipe->tail++ = regno;
+
+	pipe_2d_write(pipe, 0x6000 + regno * 4, regno);
 
 	dma_fence_get(&fence->base);
 	return &fence->base;
@@ -855,18 +854,14 @@ static irqreturn_t mwv207_pipe_2d_isr(int irq_unused, void *data)
 {
 	struct mwv207_pipe_2d *pipe = data;
 	struct pipe_2d_fence *fence, *p;
+	u32 seqno;
 
 	pipe_2d_write(pipe, 0x4308, 0xFFFFFFFF);
+	seqno = pipe_2d_read(pipe, 0x6000);
 
 	spin_lock(&pipe->fence_queue_lock);
 	list_for_each_entry_safe(fence, p, &pipe->fence_queue, q) {
-		u32 val = pipe_2d_read(pipe, fence->sync_reg) & 0xffff;
-
-		if (diag)
-			pr_info("mwv207: %s diag isr reg=%04x val=%08x want=%08x",
-				pipe->base.fname, fence->sync_reg, val,
-				fence->sync_val);
-		if (val != fence->sync_val)
+		if (fence16_after(fence->base.seqno & 0xffff, seqno & 0xffff))
 			break;
 		list_del(&fence->q);
 		pipe->completed_fence = fence->base.seqno;
