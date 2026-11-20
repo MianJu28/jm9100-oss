@@ -455,12 +455,16 @@ static void pipe_2d_reset_ring(struct mwv207_pipe_2d *pipe)
 }
 
 /*
- * 尾部描述符，与厂商 jmu_wl_tail 的 wait 形态一致：
- *   { 0x88000000 (wait), 0x80000000 (nop), 0x80000000 (nop), 0x80000000 (nop) }
- * 引擎执行到这里会挂住轮询；下一次提交时由 pipe_2d_wtol() 就地改写成
- *   { 0x89000000 (link), 下一段 gpu 地址, ... }
- * 引擎随之跳到下一段继续执行。旧实现多写了两个字（0x89000000 + 自指
- * 地址），与厂商布局不符，已按厂商形态收敛。
+ * 尾部描述符，严格照抄厂商 pipe_2d_append_wl()（vendor 5.10 源码）：
+ *   { 0x88000000 (wait), 0x80000000 (nop), 0x89000000 (link), 自指地址 }
+ * 引擎执行到 wait 后，link 跳回 wait 自己形成自环，永远停在 waitlink 循环
+ * 里“待命”。下一次提交时 pipe_2d_wtol() 把 link 目标改成新链地址，引擎
+ * 立刻从自环跳到新链。这才是 waitlink 引擎的唤醒机制。
+ *
+ * 历史曾把后两个字“收敛”成 0x80000000/0x80000000（删掉自环），结果引擎
+ * 跑过 wait 后越过链尾停机，wtol patch 一个引擎早已离开的位置 -> 唤不醒
+ * （diag 实证：启动链 sync 写了 0x5555，但每个新作业的 fence sync 永不写、
+ * adstat=0、每 2s TDR）。这与厂商源码矛盾，是自环被错误删除，这里恢复。
  */
 static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
 {
@@ -468,8 +472,8 @@ static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
 
 	*pipe->tail++ = 0x88000000;
 	*pipe->tail++ = 0x80000000;
-	*pipe->tail++ = 0x80000000;
-	*pipe->tail++ = 0x80000000;
+	*pipe->tail++ = 0x89000000;
+	*pipe->tail++ = pipe_2d_gpu_addr(pipe, wait);
 
 	return wait;
 }
@@ -479,7 +483,7 @@ static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
  *
  *   header { nop, byte16_cnt, nop, nop }
  *   write 0x40000000|sync_reg, sync_val      <- 让引擎能回写完成值
- *   tail   { 0x88000000, nop, nop, nop }     <- 挂住，等下一次 link
+ *   tail   { wait, nop, link, 自指 }          <- 自环挂住，等下一次 link patch
  *
  * 然后写 0x4200 = MODE_WAITLINK(bit29) | FROM_MEM(bit31=0) | cmdaddr>>4，
  * 再写 0x4c00 = 1（GROUNDWAVE）踢引擎。厂商在这里是 12 个字 / 48 字节，
@@ -503,10 +507,16 @@ static void pipe_2d_start(struct mwv207_pipe_2d *pipe)
 	*p++ = 0x80000000;
 	*p++ = 0x80000000;
 	pipe->last_wait = p;
-	*p++ = 0x88000000;
-	*p++ = 0x80000000;
-	*p++ = 0x80000000;
-	*p++ = 0x80000000;
+	/* 与 vendor pipe_2d_start() 一致：启动链的 wait 尾也是自环
+	 * （vendor 的 start 同样调用 pipe_2d_append_wl）。删掉自环会让引擎
+	 * 跑完启动链越过链尾停机，之后 wtol 唤不醒。 */
+	{
+		u32 *wait = p;
+		*p++ = 0x88000000;
+		*p++ = 0x80000000;
+		*p++ = 0x89000000;
+		*p++ = pipe_2d_gpu_addr(pipe, wait);
+	}
 	pipe->tail = p;
 
 	/* 环形缓冲刚被重置：起点到 tail 必须正好 48 字节（12 个字）。
