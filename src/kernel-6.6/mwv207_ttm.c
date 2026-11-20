@@ -159,6 +159,14 @@ static int mwv207_ttm_tt_populate(struct ttm_device *bdev,
 {
 	struct mwv207_device *jdev = bdev_to_jdev(bdev);
 
+	/* FIX(jm9100-oss): 交互卡顿修复 —— 本机 DMA32 zone 不存在，GTT 硬顶
+	 * 约 1.8GB（32 位 PTE 决定）。ZONE_DMA 见底时 TTM 默认的 GFP 带
+	 * __GFP_DIRECT_RECLAIM，会在同步路径里自旋几十秒（表现为主页面卡顿、
+	 * io.flutter.rast 100% CPU）。这里让页分配在少数几次重试后快速失败，
+	 * 由 mwv207_gem_create() 的 VRAM spill 兜底。ttm_pool_alloc() 会读取
+	 * ctx->gfp_retry_mayfail 并给 GFP 或上 __GFP_RETRY_MAYFAIL。 */
+	ctx->gfp_retry_mayfail = true;
+
 	return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 }
 
