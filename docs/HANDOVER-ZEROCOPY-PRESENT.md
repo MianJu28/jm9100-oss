@@ -3579,3 +3579,40 @@ CPU 跑满 io.flutter.rast、RSS 340–360MB），日志尾部固定一行
   `bo_fail=0`、`stall=0`、`alive=1` 全程，无任何崩溃标记。
 - 两轮 GTT 峰值分别 ~908MB / ~735MB（修复前 1.82GB），VRAM 峰值 ~825MB / ~907MB，
   RSS 稳定 340–345MB。两轮共 7 分钟无一次 `failed to create bo`，修复确认有效。
+
+
+---
+
+### 11.47 交互卡顿：TTM 页分配设 gfp_retry_mayfail，避免 ZONE_DMA 同步自旋（2026-11-20）
+
+**11.47.1 现象 —— 与 §11.46 不同的新症状**
+- §11.46 的 VRAM spill + pb_cache 回收修复后，PureLive **静态播放**两轮 210s soak 全过（`bo_fail=0`）。
+- 但用户复测反馈：**交互时**（如打开设置页）仍然卡顿/崩溃。静态 soak 日志反而干净（无 `failed to create bo`、无 stall）。
+- 定位证据在 17:19–17:22 交互时段的 `dmesg`（`/tmp/dmesg_full.txt:939-981`）：
+  `io.flutter.rast: page allocation failure: order:0, mode:0x100cc1(GFP_USER|GFP_DMA)`，调用链
+  `ttm_pool_alloc → mwv207_ttm_tt_populate → ttm_tt_populate → ttm_bo_handle_move_mem → ttm_bo_validate → ttm_bo_init_reserved → ttm_bo_init_validate → mwv207_bo_create → mwv207_gem_create → mwv207_gem_create_ioctl`。
+  Mem-Info：`free:1423974`（Normal 区还有 ~5.5GB）但 `Node 0 DMA free:4752kB min:4736kB`，`DMA: 0*4096kB` —— **ZONE_DMA 见底**，连 order:0 的 4KB 页都分不到。Xorg、mihomo-party 等进程同样触发。
+
+**11.47.2 机理 —— 快速失败救不了同步自旋**
+- 本机 DMA32 zone 完全不存在（`/proc/zoneinfo` Node0 DMA32 spanned/present/managed 全 0），所有 32 位可寻址 RAM 都在 ZONE_DMA，仅约 1.74GB 空闲，正好对应 GTT ~1.8GB 硬顶（32 位 GPU PTE + `bo_gpu_phys=页帧号<<12` 决定，无 IOMMU、PCI 无 DAC 能力）。
+- `mode:0x100cc1 = GFP_USER|GFP_DMA|__GFP_DIRECT_RECLAIM`。`ttm_device_init(..., USE_DMA_ALLOC|USE_DMA32)` 让 TT 页走 `dma_alloc_attrs(GFP_DMA)`；ZONE_DMA 见底时 TTM 在**同步 direct reclaim 路径里自旋几十秒** → 主页面卡死、`io.flutter.rast` 100% CPU。
+- §11.46 的 VRAM spill 只在 GEM_CREATE **返回 ENOMEM 之后**兜底，救不了这个同步自旋。
+
+**11.47.3 修复 —— 一行 gfp_retry_mayfail（KMD mwv207_ttm.c）**
+在 `mwv207_ttm_tt_populate()`（本驱动自己的 TT 页填充回调，收到 TTM 下传的 `struct ttm_operation_ctx *ctx`）里加：
+```c
+ctx->gfp_retry_mayfail = true;   /* 少数几次重试后快速失败，交给 VRAM spill 兜底 */
+return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
+```
+- 依据：内核 6.6 `include/drm/ttm/ttm_bo.h:183-193` 的 `struct ttm_operation_ctx` 有 `bool gfp_retry_mayfail`（注释：分配页时设置 `__GFP_RETRY_MAYFAIL`）。反汇编 `/lib/modules/.../ttm.ko` 的 `ttm_pool_alloc`（0x6a8c/0x6ac0）确认：读取 ctx 偏移 2 的该标志并给 GFP 或上 `0x4000`（`__GFP_RETRY_MAYFAIL`）。
+- 效果：ZONE_DMA 紧张时页分配不再顽固自旋，而是快速失败 → `mwv207_gem_create()` 的 VRAM spill 接管。改动只作用于本驱动 BO，一行、不碰 TTM 通用逻辑、不重实现 `ttm_bo_init_validate`。
+
+**11.47.4 构建/部署状态**
+- KMD 重编通过（仅编译器版本 warning），新 srcversion `C9C203F9DFC2FFE7E741CB3`、vermagic 6.6.159-arm64-desktop-hwe。
+- `switch-mwv207.sh kmd stage` 已把 ko 装到 `/lib/modules/.../updates/dkms/` + 同步 DKMS 目录 + depmod；本次 `update-initramfs` **未触发** plymouth hook 段错误（与 §11.46 不同），`unmkinitramfs` 确认 initrd 内嵌模块 srcversion 为 `C9C203F9DFC2FFE7E741CB3`。
+- UMD 未改，无需重装，仍用 payload-53（DRI `df1878c5b069…`、VA `9a393ffefe2b…`）。
+- 源码提交 `ea10eda`。**当前运行 KMD 仍 2B55D620…（未重启）；重启后生效期望 `C9C203F9DFC2FFE7E741CB3`。**
+
+**11.47.5 边界/待验证**
+- 需用户手动重启后用 xdotool 做交互压测（打开设置页、反复点房间）验证不再卡顿/崩溃；本轮只完成到 stage，交互实测留待重启后。
+- 该修复不提高 GTT 1.8GB 物理硬顶，只把"撞顶时的同步自旋"变成"快速失败 + VRAM 兜底"。
