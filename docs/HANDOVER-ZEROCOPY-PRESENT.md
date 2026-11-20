@@ -3707,3 +3707,29 @@ return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 - 待用户重启后验证：`cat /sys/module/mwv207/srcversion`=`46E7EF7BA2A4F9877D0726E`；`~/dev-bin/j2dtest 64 64 11`（vendor_ping）不再超时；mode 0/1（fill/copy）与 mode 6（vendor_fill）目标区出现 `0x00ff00ff` 填充；(`/proc/interrupts` 里 `mwv207_2d0` 计数随提交增长)。
 - 若 IRQ 触发但 fill/copy 仍不写显存，则存在数据通路第二处缺口（私有 MMU/门控），需继续定位。
 - diag 参数仅调试用，生产保持 0。
+
+
+### 11.51 2D 完成中断修复（续 §11.50）：真正的门铃是 0x6000+regno（2026-11-20 19:4x）
+
+**11.51.1 §11.50 的 0x6000=seqno 不够**
+- §11.50 的"链尾补写 0x6000=seqno"重启后（srcversion `46E7EF7B`）4 个 j2dtest 模式仍全部 5s 超时，IRQ 91 `mwv207_2d0` 仍恒 0。
+- 决定性探针（probe6000.py，j2dtest 与探针同会话并发跑）：BAR1 `0x96e000`（引擎侧 0x6000）随每次重试 0x3c→0x3d→0x3e→0x3f 递增 —— **引擎确实执行了 0x6000 写**，但 `status=0x2100` 从不含 hwirq 17 的 bit（0x20000）。⇒ 写 0x6000 本身不是中断触发条件。
+
+**11.51.2 真正根因：OSS 劫持了硬件门铃寄存器区**
+- vendor 5.10 `pipe_2d_append_fence()`（ref/kernel-5.10/.../mwv207_pipe_2d.c:298-325）链里写两条：`{0x40000000|0x6000, seqno}` 与 `{0x40000000|0x6000|regno<<2, regno}`（regno=(next_fence&0x1f)+1），并 CPU 预写 `pipe_2d_write(0x6000+regno*4, regno)`。**引擎把 regno 写进 0x6000+regno*4 这一动作本身才断言完成中断**；vendor ISR（400-425）读 0x6000 拿 seqno、`fence16_after()` 逐个 signal。
+- OSS 历史实现把 `0x6004+(seqno&15)*4` 当"私有 sync"写自定义值 `sync_val=(seqno^0x5555)|1`，从不写门铃 regno ⇒ 硬件不认、hwirq 17 永不断言。
+
+**11.51.3 修复（本次，完整恢复 vendor 机制）**
+- `pipe_2d_append_fence()` 改为 vendor 4 字链：写 `0x6000=seqno` + 写 `0x6000+regno*4=regno`，并 CPU 预写门铃；删掉私有 sync 写。链仍 4 字（16 字节对齐），header 跨度计算不变。
+- `mwv207_pipe_2d_isr()` 改为 vendor 式：清 0x4308 后 `seqno=pipe_2d_read(pipe,0x6000)`，遍历 fence_queue 用已有的 `fence16_after(fence->base.seqno&0xffff, seqno&0xffff)` 判断完成并 signal。
+- 结构体里遗留的 sync_reg/sync_val 字段与 pipe_2d_sync_val() 现无人使用（无害，待清理）。
+
+**11.51.4 构建与部署状态**
+- KMD 编译通过；新 srcversion `FC88973BEE33877D69CB26B`（旧 46E7EF7B…）。
+- 已 `switch-mwv207.sh kmd stage`（updates/dkms + DKMS 1.0.0 + depmod）；update-initramfs 又见 hook 段错误 + dracut-install cp 139（既有问题），但 `unmkinitramfs` 确认 initrd 内嵌 ko srcversion=FC88973BEE33877D69CB26B。**当前运行仍 46E7EF7B…，重启后生效**。
+- UMD 未改，仍 payload-53。提交：`9192f70 kmd: 恢复 vendor 2D 完成中断门铃机制(0x6000+regno), signal fence`。
+
+**11.51.5 待验证与边界**
+- 待用户重启后验证：`cat /sys/module/mwv207/srcversion`=`FC88973BEE33877D69CB26B`；`~/dev-bin/j2dtest 64 64 11`（vendor_ping）不再超时；mode 0/1/6 fill/copy 目标区出现 `0x00ff00ff`；`/proc/interrupts` 里 `mwv207_2d0` 计数随提交增长。
+- 若 IRQ 触发但仍不写显存，则存在数据通路第二处缺口（私有 MMU/门控），需继续定位。
+- diag 参数仅调试用，生产保持 0。

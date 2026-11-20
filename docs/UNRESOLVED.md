@@ -2466,6 +2466,8 @@ submit 返回的 fence），属于 UMD 侧行为改动，收益依赖机器负�
 
 > 2026-11-20 19:1x 更新：2D bring-up 新进展见 §11.49/§11.50。自环修复（0386653A）重启后 j2dtest 仍超时；决定性定位=引擎已执行 fence sync 写（probe 扫到 0x6018/0x601c=0x553d）但 hwirq 17 从不断言，根因是 OSS fence 链从不写 vendor 的完成寄存器 0x6000。已修：append_fence 链尾补写 0x6000=seqno（新 ko 46E7EF7B，待重启验证）。
 
+> 2026-11-20 19:4x 更新（§11.51）：§11.50 补写 0x6000=seqno 重启后 IRQ 仍 0；probe6000.py 证明引擎确实执行了 0x6000 写（0x3c→0x3f 递增）⇒ 写 0x6000 不是中断触发条件。真正根因=OSS 劫持了硬件门铃寄存器 0x6004+ 写自定义 sync 值，硬件完成中断从不断言。已完整恢复 vendor 机制（链写 0x6000+regno*4=regno + ISR 读 0x6000/fence16_after），新 ko FC88973BEE33877D69CB26B 待重启验证。
+
 **厂商 2D 命令通路（我方缺的那块）**
 - `jmgpu_garbage.c:950-975` `j9_handle_j9m_muriculate()` 收到
   `struct drm_jm_j2d_send_cmd` 直接转 `j9_handle_insurrecto(gdev->p2d,
