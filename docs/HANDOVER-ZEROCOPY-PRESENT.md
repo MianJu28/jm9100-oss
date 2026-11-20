@@ -4258,3 +4258,88 @@ DDX 已回滚到 `8f9305e7ec743eabc961dc4043faf082`（与交接单一致，无 F
    X server 的 flip 判定（等于自己维护 present 分叉，收益不明）。§11.32/§11.36/§11.37
    的历史提法在此更正。
 
+### 11.57 全量重测基线（2026-11-21 02:4x，收尾）
+
+移植收尾时把**全部功能回归 + 全部性能口径**在同一台机上重跑了一遍，作为此后任何改动的
+对照基线。现场：KMD `81D3472E4E48CA5F9A39C89`、`gtt_spill_mb=800`、UMD DRI
+`df1878c5b069e5507ed97492d05c2761` / VA `9a393ffefe2b3b0230a44f62743586ac`
+（payload-53）、DDX `8f9305e7ec743eabc961dc4043faf082`、git HEAD `c1641ee`。
+
+#### 11.57.1 功能回归（全绿）
+
+| 项 | 结果 |
+|---|---|
+| `tests/jpeg-width/check.sh` | **[PASS] 全部宽度符合预期**（16 宽度；DRI 段 320/448/720/1366 = 74.27 / 66.30 / 73.60 / 73.63 dB） |
+| `tests/j2d-copy/check.sh` | **[PASS] 2D fill/copy 全部尺寸通过**（64²/800×600/1920×1080/2560×1440） |
+| VP9 1080p 软/硬 md5 | **MATCH** `a79a5bca2e28…` |
+| H.264 1080p 软/硬 md5 | **MATCH** `a02c627fe131…` |
+| H.265 1080p 软/硬 md5 | **MATCH** `a337d5aa8103…` |
+
+（md5 口径：软解 `-vf format=nv12`，硬解 `-vf hwdownload,format=nv12`，两侧都归一到 NV12。）
+
+#### 11.57.2 JPEG 解码 CPU 成本（200 帧 loop，utime）
+
+| 场景 | 软解 | 硬解 | 加速 |
+|---|---|---|---|
+| 1920×1080 | 0.95 s | **0.17 s** | 5.6× |
+| 4096×4096 | 6.44 s | **0.44 s** | 14.6× |
+| 1366×768（补 2 列） | 0.21 s | **0.11 s** | 1.9× |
+| 720×240（补 3 列） | 0.155 s | **0.115 s** | 1.35× |
+| 1366×768 + DRI（`-restart 3`） | 0.21 s | **0.114 s** | 1.85× |
+
+三轮重复一致（波动 <5%）。非对齐宽度和 DRI 现在都比软解快 —— §11.43.6 记的
+「非对齐宽度禁缓存时比软解慢」只在 `MWV207_JPEG_NOPADCACHE=1` 下成立，
+逐帧缓存命中（看图/`-loop 1`）时反超。
+
+#### 11.57.3 3D / 显示（glmark2 与 present）
+
+| 口径 | FPS |
+|---|---|
+| glmark2 全套（duration=2，窗口态） | score **1361** |
+| glmark2 `build` 离屏 | **5180–5204** |
+| glmark2 `build` 窗口 `--frame-end=finish` | **5188** |
+| glmark2 `build` 窗口 `--frame-end=default` | **1901** |
+| glmark2 `build` 窗口 `--frame-end=readpixels` | **4303** |
+| glxgears（vblank off） | **6532** |
+
+逐场景（窗口态 duration=2）：build 1901 / texture 1467 / shading 1618 / bump 1964 /
+conditionals 1451 / jellyfish 736 / shadow 854 / terrain 118 / refract 103 /
+effect2d 1305 / pulsar 1660 / desktop 614 / buffer 1192 / function 1433 / loop 1443。
+
+present 纯路径（pbench，无 vsync）：300×300 0.084 ms（11842 FPS）、
+800×600 0.379 ms（2637 FPS）、1920×1080 1.334 ms（750 FPS）。
+
+上屏判据（MSC 真值，唯一不受口径影响的）：800×600 clear+swap 10.000 ms/帧 = 100.0 FPS，
+客户端实际吞吐 85–86 FPS，屏幕 100 FPS ⇒ **比值 85–86%，没有跑飞**。
+X Present 纯路径 300×300 / 800×600 均 100 FPS、timeouts=0。
+
+#### 11.57.4 数据搬运
+
+| 项 | 结果 |
+|---|---|
+| glBufferSubData 4 MB ×20 | 0.30 ms（13.0 GB/s） |
+| map READ + memcpy 4 MB ×20 | 0.29 ms（13.4 GB/s） |
+| map WRITE + memcpy 4 MB ×20 | 0.30 ms（13.0 GB/s） |
+| rbbench 回读 4 MB | 0.35 ms/次（11.25 GB/s） |
+| rbscale 1024² | 2.877 ms/次（1.36 GB/s） |
+| rbscale 2048² | 8.737 ms/次（1.79 GB/s） |
+| 纹理上传 1024² 全量 | 1.25 ms（0.17 GB/s） |
+
+#### 11.57.5 视频解码 + VPP（1080p，120 帧，`-f null`）
+
+| 项 | fps |
+|---|---|
+| VP9 1080p 解码 | 162 |
+| H.264 1080p 解码 | 300 |
+| H.265 1080p 解码 | 316 |
+| VP9 1080p→720p（scale_vaapi） | 146 |
+
+#### 11.57.6 测量纪律（本轮踩到的）
+
+1. `tools/perf-suite.sh` 里 `export DISPLAY=${DISPLAY:-:0}` —— 重启 X 后显示号会变
+   （本轮变成 `:4`），不显式传 `DISPLAY` 会得到一整屏 `FAIL` 和 0 FPS。
+2. 两套性能脚本**不能同时跑**：crossstack 与 perf-suite 并发时离屏 build 从 5180 掉到
+   681 FPS。串行跑。
+3. `/usr/bin/time` 在本机不存在，计时用 bash 内建 `TIMEFORMAT=%U; time …`。
+4. 重启会清空 `/tmp`，JPEG 测试图（`/tmp/perf-all/*.jpg`）要重建。
+
