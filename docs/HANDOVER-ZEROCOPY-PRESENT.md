@@ -3150,3 +3150,12 @@ if (config->profile == PIPE_VIDEO_PROFILE_JPEG_BASELINE &&
   解码器：即便 256 宽（硬件解得对）它在 MCU 39 分量 2 处仍 `bad huffman`，bug 未定位。
 - 若将来碰到“拒绝后客户端不回落而是黑屏”的应用，可临时 `MWV207_JPEG_ALLOW_MISALIGNED=1`
   恢复旧行为（代价是坏图/TDR）。
+
+**客户端实测（2026-11-20）**
+
+| 客户端 | 320 宽（不满足 `ceil(w/16)%8`） | 1920 宽（满足） | 说明 |
+|---|---|---|---|
+| `ffmpeg` | 回落软解，与软解 99.90 dB | 硬解 74.17 dB | 参考实现 |
+| `ffplay` | — | — | 本机 ffplay 没编入 `-hwaccel`（`Failed to set value "vaapi" for option "hwaccel": Option not found`），无法验证 |
+| `mpv` | 软解 | 软解 | `[vd] Not trying to use hardware decoding: codec mjpeg is not on whitelist.`；即使加 `--hwdec-codecs=all`，320/1920 仍 `[vd] Using software decoding.` ⇒ mpv 对 JPEG 根本不走硬解，不存在坏图风险 |
+| GStreamer `vaapijpegdec` | 无结论 | 无结论 | 本机该元素输出为空、rc 不稳定（另打印 `mwv207: 私有 ioctl 被拒(EACCES)，已改用 render 节点`），不足以作结论；同机 `vajpegdec` 在 320 上报 `not-negotiated` |
