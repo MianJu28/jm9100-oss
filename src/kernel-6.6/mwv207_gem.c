@@ -31,8 +31,19 @@
  * VRAM 是独立 ~2GB 池。TT 用量超过该阈值(MiB)时, 新 GTT BO 直接把
  * VRAM 放进 placement(TTM 优先落 VRAM), 不再先撞 TT。
  * 0 = 关闭 proactive, 退回旧的 "失败后 spill" 行为。
- * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=600 */
-static unsigned int gtt_spill_mb = 1200;
+ *
+ * 默认值 800 的依据(2026-11-21 实测, 见 HANDOVER-ZEROCOPY-PRESENT §11.55):
+ * - 分流拐点精确跟随阈值(400/800/1200 分别在 432/800/1200MB 触发), 机制正确;
+ * - 开启分流后 200x8MB BO 分配从 0.074 ms/个 降到 0.010 ms/个(快 7 倍,
+ *   因为不再触发 TTM reclaim); 阈值 1600 太晚, 已回落到 0.044 ms/个;
+ * - 阈值 400/800/1200 对 glmark2(5190-5226 FPS)、H.264/JPEG 硬解均无可测差异,
+ *   即分流本身没有性能代价;
+ * - 但 GTT 硬顶 ~1.8GB, 阈值 1200 时只留 620MB 余量, 800 时留 836MB,
+ *   且 VRAM 侧实际只吸收了 ~216MB(BAR2 可见窗口仅 256MB, 是硬上限),
+ *   所以阈值越低越安全、代价是 3D 可用 VRAM 变小(400 时 VRAM 已占 515MB)。
+ * 800 是"安全余量翻倍、VRAM 仍充裕"的平衡点。
+ * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=1200 可退回更保守的旧行为。 */
+static unsigned int gtt_spill_mb = 800;
 module_param(gtt_spill_mb, uint, 0644);
 MODULE_PARM_DESC(gtt_spill_mb,
 		"TT(GTT) usage in MiB above which new GTT BOs prefer VRAM (0=disable)");
