@@ -3393,3 +3393,66 @@ Huffman 表结构）：
 |---|---|
 | `MWV207_JPEG_NOSTRIP=1` | 关闭“去重启”，复现旧行为（只解第一个重启段） |
 | `MWV207_JPEG_NOPAD=1` / `MWV207_JPEG_NOPADCACHE=1` | 同 §11.43.7 |
+
+---
+
+### 11.45 应用反馈“显卡驱动卡死”——BO 分配失败后 NULL deref（2026-11-20）
+
+**11.45.1 现象与分析**
+
+用户反馈文档 V02.91-Linux-ARM64显卡驱动卡死.md：PureLive 打开一会儿“卡死”（窗口消失、
+CPU 跑满 io.flutter.rast、RSS 340–360MB），日志尾部固定一行
+`mwv207: failed to create bo, size: 0x780000, domain: 0x1`；LIBGL_ALWAYS_SOFTWARE=1
+不崩、glmark2 长时间不崩、空白 Flutter app 不崩。
+
+读源码定位到两处缺陷：
+
+1. **UMD 空指针解引用（真正致命点）**：`mwv207_resource.c` 的 `resource_create()` 在
+   `bo_create()` 返回 NULL 后**没有检查**就 `return &res->base`；上层第一次
+   `bo_map(ctx->ws, res->bo)` 解引用 `bo->logical` → 段错误，进程只留下那一行日志
+   就无声消失。`get_tile_info()` 里 `bo_map(tile->bo)` 是同类问题。对照 vendor
+   mesa-22.3.7 的写法，那里有 `if (!res->bo) { FREE(res); return NULL; }`。
+   注：用户文档把 `domain: 0x1` 说成 VRAM 是错的——UMD enum 里
+   `GTT=0x1 / VRAM=0x2`，实际是 GTT 域的 7.5 MiB（1920×1080×4 整屏缓冲）。
+
+2. **KMD 分配兜底不足**：`mwv207_gem_create()` 的重试原来只覆盖“清 CPU_ACCESS flag”
+   和“VRAM(0x2)”两种窄情况。PureLive 的 GTT(0x4)+CPU_ACCESS 分配失败后清 flag
+   再试仍失败就直接返回 -ENOMEM，无 SYSTEM 域兜底。本机 15 GiB RAM 但 KMD
+   DMA mask 32 位，DMA32 空闲仅 ~1.6 GiB，这正是 GTT BO 分配失败的土壤。
+
+3. **可观测性缺失**：DRM sysfs 没有 `mem_info_vram_*` / `mem_info_gtt_*`，应用无法在
+   分配前预判余量（反馈文档里明确提出）。
+
+**11.45.2 修复（提交 31d07be）**
+
+| 文件 | 修复 |
+|---|---|
+| `src/mwv207-umd/drivers/mwv207/mwv207_resource.c` | `resource_create()` 补 `if (!res->bo)` 检查（释放 linear + FREE(res) + return NULL）；`get_tile_info()` 补 NULL 检查返回 `PIPE_ERROR_OUT_OF_MEMORY`；`set_miptree()` 在平铺元数据 BO 分配失败时降级线性模式 |
+| `src/kernel-6.6/mwv207_gem.c` | 重试兜底从 `preferred_domain == 0x2` 放宽为 `!(preferred_domain & 0x1)`——任何域都加 `TTM_PL_SYSTEM(0x1)` 再试一次；SYSTEM 用普通系统页，不需 32 位 DMA 映射，一定分配得到，提交路径会把 SYSTEM BO 迁到 TT/VRAM |
+| `src/kernel-6.6/mwv207_drv.c` | 新增 4 个 sysfs 属性 `mem_info_vram_total/used` 与 `mem_info_gtt_total/used`（VRAM 用量取 ttm VRAM manager，GTT total 固定 0x80000000=2 GiB），probe 里注册、remove/err 路径撤销；注册失败仅告警不致命 |
+
+**11.45.3 验证与部署状态**
+
+- UMD：不能用单换 DRI 的方式验证（版本戳不匹配会回退 llvmpipe）。用自洽 sim 目录
+  （`./tools/build-umd.sh sim`）跑：`glxinfo -B` → OpenGL renderer `MWV207 (JingjiaMicro)`、
+  加速 yes、戳 `(git-b7cf4a5085)`；`glmark2 --off-screen -b build` → 3735 FPS、
+  无 NULL deref 崩溃。修复后 UMD 全部产物戳一致。
+- KMD：`make -C /usr/src/linux-headers-$(uname -r) M=src/kernel-6.6 modules -j2` 编译通过，
+  srcversion `1CCA9B651C82BEF617EEAD8`。已执行 `sudo ./switch-mwv207.sh kmd stage`
+  暂存到 `/lib/modules/<kver>/updates/dkms/mwv207.ko` 并 depmod；**当前运行的内核模块
+  未变**（仍是 `C0A6D2BE7744797B0E1B2A3`），重启后新模块由 updates 优先级生效。
+  重启后验证：`cat /sys/module/mwv207/srcversion` 应为 `1CCA9B651C82BEF617EEAD8`；
+  `cat /sys/bus/pci/devices/0000:07:00.0/mem_info_vram_{total,used}` 应能看到数值。
+  注意：stage 时 initramfs 刷新被既有的 plymouth hook 段错误打断（与本修复无关），
+  但模块文件与 depmod 已完成，正常从磁盘根分区启动时不影响 updates 目录优先加载。
+- 载荷：已用 `tools/make-payload.sh -v 52` 生成 `payload-52`（戳全部统一为
+  `git-b7cf4a5085`，含修复后 UMD），`PAYLOAD_SRC=~/jm9100-oss/payload-52 ./switch-mwv207.sh
+  umd check` 预检通过。**载荷与 KMD 的正式部署（umd install / 重启）留给用户手动执行**，
+  会动到显示栈与桌面，不在本会话自动进行。
+
+**11.45.4 边界**
+
+- 这是“分配失败时的崩溃”修复，不是“分配失败的根治”：DMA32 池紧张的根因仍需
+  `<6.13` 内核改 DMA mask 或调 ttm `dma32_pages_limit`／减少整屏缓冲驻留；SYSTEM 兜底
+  保证不再崩，但性能可能略降（系统页需提交路径迁移）。
+- 4:4:4 / 灰度 JPEG 仍不支持（见 §11.44.5），与本问题无关。

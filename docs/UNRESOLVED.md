@@ -72,7 +72,14 @@ modinfo /lib/modules/…/updates/dkms/…    -> srcversion 0EFB7F4433EA5311B08E8
 
 ---
 
-### 0.1 未解决项速览（2026-11-10 复核）
+> 2026-11-20 15:2x 更新（提交 `31d07be`）：用户反馈 V02.91 的 PureLive
+> “显卡驱动卡死”已修复——根因是 UMD `resource_create()` 在 BO 分配失败后返回
+> `bo==NULL` 的 resource，上层 `bo_map` 解引用段错误；同时 KMD `mwv207_gem_create()`
+> 对 GTT 分配失败无 SYSTEM 域兜底。详见 `docs/HANDOVER-ZEROCOPY-PRESENT.md` §11.45。
+> 修复已 UMD sim 验证（glmark2 3735 FPS 无崩溃）、KMD 已 stage（重启后生效），
+> 载荷 `payload-52` 已生成、`umd check` 通过；正式 umd install / 重启由用户手动执行。
+
+## 0.1 未解决项速览（2026-11-10 复核）
 
 按"是否影响出厂可用性"排序；详细条目见对应章节。
 
