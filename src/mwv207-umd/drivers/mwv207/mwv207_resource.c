@@ -155,6 +155,12 @@ mwv207_get_tile_info(struct mwv207_screen *screen,
    tile->bo = screen->ws->bo_create(screen->ws, tile_size,
       MWV207_DOMAIN_VRAM, MWV207_FLAG_CPU_ACCESS);
 
+   /* FIX(jm9100-oss): 平铺元数据 BO 也可能分配失败; 原来紧接着就
+    * bo_map(tile->bo) 解引用 bo->logical, 同样是段错误来源。失败时
+    * 返回错误, 让 mwv207_set_miptree 把资源降级成线性模式。*/
+   if (!tile->bo)
+      return PIPE_ERROR_OUT_OF_MEMORY;
+
    void *dst = screen->ws->bo_map(screen->ws, tile->bo);
    memset((void *)dst, (uint8_t)0, tile_size);
    screen->ws->bo_unmap(screen->ws, tile->bo);
@@ -261,8 +267,14 @@ mwv207_set_miptree(struct mwv207_screen *screen,
    if (whandle)
       res->size += whandle->offset;
 
-   if (res->mode != MWV207_LINEAR)
-      mwv207_get_tile_info(screen, res, 0);
+   if (res->mode != MWV207_LINEAR) {
+      if (mwv207_get_tile_info(screen, res, 0) != PIPE_OK) {
+         /* 平铺元数据 BO 分配不到: 降级为线性, 不把 tiling 打开。 */
+         res->mode = MWV207_LINEAR;
+         res->ts.bo = NULL;
+         res->ts.enable = false;
+      }
+   }
 
    mwv207_get_image_info(res);
 
@@ -368,6 +380,19 @@ resource_create(struct pipe_screen *pscreen,
       res->bo = screen->ws->bo_from_handle(screen->ws, whandle, res->size);
    else
       res->bo = screen->ws->bo_create(screen->ws, res->size, domain, flag);
+
+   /* FIX(jm9100-oss): BO 创建失败绝不能返回一个 bo==NULL 的 resource。
+    * 原来这里直接 return &res->base, 上层拿到后第一次 bo_map(ctx->ws,
+    * res->bo) 会 deref bo->logical, 直接段错误 —— 表现就是应用只打一行
+    * "failed to create bo" 然后窗口无声消失(用户反馈的 PureLive 卡死)。
+    * 对照 vendor 22.3.7 的写法: 释放并报告失败, 让 Mesa 走常规 error path。
+    * (from_handle 路径的 BO 归 winsys export table 所有, 此处无需释放 BO。)*/
+   if (!res->bo) {
+      if (res->linear)
+         pscreen->resource_destroy(pscreen, res->linear);
+      FREE(res);
+      return NULL;
+   }
 
    return &res->base;
 }

@@ -107,7 +107,17 @@ retry:
 				flags &= ~(1<<0);
 				goto retry;
 			}
-			if (preferred_domain == 0x2) {
+			/* 原来的重试只覆盖两种窄情况: CPU_ACCESS flag 和
+			 * VRAM-only(0x2)。PureLive 崩溃的 BO 是 GTT(0x4),
+			 * 第一次带 CPU_ACCESS 失败、清 flag 再试仍失败, 就直接
+			 * 把 -ENOMEM 返回给用户态, 没有最后一道兜底。
+			 *
+			 * FIX(jm9100-oss): 任何域都把 TTM_PL_SYSTEM(0x1) 加进
+			 * placement 再试一次。SYSTEM 域用普通系统页, 不需要
+			 * 32 位 DMA 映射, 几十 MiB 的分配一定成功; GPU 真正
+			 * 要用时提交路径(mwv207_submit.c)会把 SYSTEM BO 迁到
+			 * TT/VRAM。用位判断而非 ==0x2 也顺带覆盖 0x6 等组合域。*/
+			if (!(preferred_domain & 0x1)) {
 				preferred_domain |= 0x1;
 				goto retry;
 			}

@@ -143,6 +143,54 @@ static const struct drm_ioctl_desc mwv207_ioctls_drm[] = {
 	DRM_IOCTL_DEF_DRV(MWV207_SUBMIT, mwv207_submit_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 };
 
+/* FIX(jm9100-oss): 暴露显存/GTT 用量给应用, 让 PureLive 这类客户端能在
+ * 分配前看到余量(用户反馈文档里明确提到 sysfs 无 mem_info_* 无法预判)。
+ * 沿用标准 DRM 驱动的 mem_info_vram_* / mem_info_gtt_* 命名。 */
+static ssize_t
+mem_info_vram_total_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mwv207_device *jdev = dev_get_drvdata(dev);
+	return sysfs_emit(buf, "%llu\n", jdev->vram_size);
+}
+static ssize_t
+mem_info_vram_used_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mwv207_device *jdev = dev_get_drvdata(dev);
+	struct ttm_resource_manager *man = ttm_manager_type(&jdev->bdev, TTM_PL_VRAM);
+	u64 used = man ? ttm_resource_manager_usage(man) : 0;
+	return sysfs_emit(buf, "%llu\n", used * PAGE_SIZE);
+}
+static ssize_t
+mem_info_gtt_total_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	/* GTT(TT) range manager 初始化上限 0x80000000 (2 GiB)。 */
+	return sysfs_emit(buf, "%llu\n", 0x80000000ULL);
+}
+static ssize_t
+mem_info_gtt_used_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mwv207_device *jdev = dev_get_drvdata(dev);
+	struct ttm_resource_manager *man = ttm_manager_type(&jdev->bdev, TTM_PL_TT);
+	u64 used = man ? ttm_resource_manager_usage(man) : 0;
+	return sysfs_emit(buf, "%llu\n", used * PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(mem_info_vram_total);
+static DEVICE_ATTR_RO(mem_info_vram_used);
+static DEVICE_ATTR_RO(mem_info_gtt_total);
+static DEVICE_ATTR_RO(mem_info_gtt_used);
+
+static struct attribute *mwv207_mem_info_attrs[] = {
+	&dev_attr_mem_info_vram_total.attr,
+	&dev_attr_mem_info_vram_used.attr,
+	&dev_attr_mem_info_gtt_total.attr,
+	&dev_attr_mem_info_gtt_used.attr,
+	NULL,
+};
+static const struct attribute_group mwv207_mem_info_group = {
+	.name = NULL,
+	.attrs = mwv207_mem_info_attrs,
+};
+
 static struct drm_driver mwv207_drm_driver = {
 	.driver_features	= DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER,
 	.fops                   = &mwv207_drm_driver_fops,
@@ -421,6 +469,11 @@ static int mwv207_pci_probe(struct pci_dev *pdev,
 	ret = drm_dev_register(&jdev->base, 0);
 	if (ret)
 		goto err_kms;
+
+	/* 显存用量 sysfs 属性(失败不致命, 仅记日志)。 */
+	ret = sysfs_create_group(&jdev->dev->kobj, &mwv207_mem_info_group);
+	if (ret)
+		drm_warn(&jdev->base, "failed to create mem_info sysfs group (%d)\n", ret);
 	/*
 	 * FIX(jm9100-oss,fbdev-double-reg): 这里原本是两条互相独立的 #if。
 	 *
@@ -450,6 +503,7 @@ static int mwv207_pci_probe(struct pci_dev *pdev,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
 err_drm:
 #endif
+	sysfs_remove_group(&jdev->dev->kobj, &mwv207_mem_info_group);
 	drm_dev_unregister(&jdev->base);
 err_kms:
 	mwv207_kms_fini(jdev);
@@ -475,6 +529,7 @@ static void mwv207_pci_remove(struct pci_dev *pdev)
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0))
 	mwv207_fbdev_fini(jdev);
 #endif
+	sysfs_remove_group(&jdev->dev->kobj, &mwv207_mem_info_group);
 	drm_dev_unregister(&jdev->base);
 	mwv207_kms_fini(jdev);
 	mwv207_kctx_fini(jdev);
