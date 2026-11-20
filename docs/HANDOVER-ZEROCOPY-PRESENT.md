@@ -3450,6 +3450,23 @@ CPU 跑满 io.flutter.rast、RSS 340–360MB），日志尾部固定一行
   umd check` 预检通过。**载荷与 KMD 的正式部署（umd install / 重启）留给用户手动执行**，
   会动到显示栈与桌面，不在本会话自动进行。
 
+**11.45.3b 用户重启后的最终验证（2026-11-20 15:45，全部通过）**
+
+用户装 payload-52 并重启后现场核对：
+
+- 第一轮重启发现 KMD 仍是旧模块 `C0A6D2BE…`：根因是 stage 时 `update-initramfs`
+  被 plymouth hook 段错误(139)打断，initrd 里还是 02:10 的旧 ko。手动重跑
+  `update-initramfs -u -k $(uname -r)`（这次 rc=0）后确认 initrd 内嵌模块已更新。
+- 第二轮重启后 KMD srcversion `1CCA9B651C82BEF617EEAD8`，4 个 mem_info 属性全部出现；
+  但 `mem_info_vram_used` 显示 1188464427008（1.1 TB）远超 total 2 GiB——
+  **6.6 内核 `ttm_resource_manager_usage()` 返回的是字节数**，照旧内核习惯多乘了
+  `PAGE_SIZE`。修复（提交 `f9e586e`）去掉乘法后重编暂存、再刷 initrd、第三次重启。
+- 最终状态（15:45）：运行 KMD srcversion `E1A2A90A284F29EEE97B6F6`；
+  `mem_info_vram_total=2147483648`、`vram_used=315011072`（约 300 MiB，合理）、
+  `gtt_total=2147483648`、`gtt_used=102400`；`glxinfo` renderer = MWV207、
+  戳 `git-b7cf4a5085`；glmark2 offscreen build 5118 FPS 无崩溃；
+  `tests/jpeg-width/check.sh` 16 宽度 + DRI 段全 PASS。
+
 **11.45.4 边界**
 
 - 这是“分配失败时的崩溃”修复，不是“分配失败的根治”：DMA32 池紧张的根因仍需
