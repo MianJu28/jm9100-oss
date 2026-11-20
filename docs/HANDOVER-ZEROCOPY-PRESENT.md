@@ -3676,3 +3676,34 @@ return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 - 待用户重启后验证：`cat /sys/module/mwv207/srcversion` 应为 `0386653AA4F209FF2EF0D44`；`~/dev-bin/j2dtest 64 64 6`（vendor_fill）与 mode 0/1（fill/copy）不再 5s 超时、目标区出现 0x00ff00ff 填充。
 - 2D 数据通路是否还有第二处缺口（如私有 MMU/门控）需验证后才知道；本修复针对的是"引擎跑飞停机"这一已确证根因。
 - diag 参数（`/sys/module/mwv207/parameters/diag`）仅调试用，默认 0，生产保持 0。
+
+
+### 11.50 2D bring-up 续：完成中断未触发——引擎执行了 fence 写但 hwirq 17 从不断言（2026-11-20 19:1x）
+
+**11.50.1 现象（§11.49 自环修复重启后仍失败）**
+- 运行 KMD srcversion `0386653AA4F209FF2EF0D44`（自环修复已生效），`~/dev-bin/j2dtest 64 64 11`（vendor_ping）仍 5s 超时：`等待 2D fence 超时 (poll=0)`。
+- `diag=1` 与 `diag=2` 都超时；自环确实在链里、wtol patch 落到了引擎可见物理显存。
+
+**11.50.2 决定性定位：引擎执行了命令，但中断不触发**
+- 物理显存直读 ring 链（barmap resource2）：启动链 @0x40000 与新提交链 @0x41000 内容都正确；in-flight 时启动链 wait 被 wtol 正确 patch 成 link→新链（rdring.py）。
+- 全 33 个 sync 寄存器扫描（probe2/probe4.py）：in-flight 时 0x6018/0x601c/0x6020 出现 `0x553d/0x553f` —— **引擎真的执行了 fence sync 写命令**。"引擎没有执行本提交"是 j2dtest 的误导文案。
+- 但 IRQ 91 `mwv207_2d0` 计数恒为 0；`/proc/interrupts` 主 MSI `mwv207_isr` 在增长。probe3.py 轮询 IRQ 状态 `status=0x2100/0x1800 enable=0xa0000/0x403 adstat=0` —— hwirq 17（bit 0x20000）从未断言。⇒ **fence 永不 signal 的根因是 2D 完成中断从未产生**，不是命令没执行。
+
+**11.50.3 根因：OSS fence 机制从不写 0x6000**
+- vendor 5.10 `pipe_2d_append_fence`（ref/kernel-5.10/.../mwv207_pipe_2d.c:298-325）链首写 `{0x40000000|0x6000, seqno}`，ISR（400-425）读 `seqno = pipe_2d_read(pipe, 0x6000)` 判断完成 —— 引擎写 0x6000 就是"报告本帧完成、断言中断"的动作。
+- OSS `pipe_2d_append_fence`（src/kernel-6.6/mwv207_pipe_2d.c:629-665）只写 `0x6004+(seqno&15)*4` 私有 sync，**从不写 0x6000**；ISR（852-880）逐个读私有 sync 比对。硬件无从得知完成 seqno，故 hwirq 17 永不断言。
+- 已排除：regbase 别名（读写/kick 同址，struct 只有一个 regbase）；链覆盖自跳（ring_start=0x40000、新链 0x41000 slot1、启动链 wait 0x40020 不重叠）；TOP 寄存器 / BO 域 / MMU / 门控（前序块已排除）；kick 候选 0x4C00/4C24/4C04/4C20/4024/4224/4800/4300 逐个写都唤不醒（但 fence sync 后来证明被写，说明 kick 有效）；CPU 手动写 0x6000 不触发 IRQ（引擎命令写与 CPU 写路径不同）。
+
+**11.50.4 修复（本次）**
+- `pipe_2d_append_fence()` 链尾把原来补的两个 NOP 换成一条写 `0x6000=seqno` 的命令：`*tail++ = 0x40000000|0x6000; *tail++ = (u32)(fence->base.seqno & 0xffff);`。
+- 放私有 sync 之后，保证 ISR 进来时私有 sync_val 已就位（完成判定仍走原有私有 sync 比对，不改 ISR）；字数不变（4 字=16 字节对齐），header 跨度计算不变。marker `FIX(jm9100-oss): 2D 完成中断`。
+
+**11.50.5 构建与部署状态**
+- KMD 编译通过；新模块 `srcversion=46E7EF7BA2A4F9877D0726E`（旧 0386653A…）。
+- 已 `switch-mwv207.sh kmd stage`（updates/dkms + DKMS 1.0.0 + depmod）；update-initramfs 又见 dracut-install cp 139（既有问题），但 `unmkinitramfs` 确认 initrd 内嵌 ko srcversion=46E7EF7B。**当前运行仍 0386653A…，重启后生效**。
+- UMD 未改，仍 payload-53。提交：`4ece702 kmd: 2D fence 链补写 0x6000 触发完成中断`。
+
+**11.50.6 待验证与边界**
+- 待用户重启后验证：`cat /sys/module/mwv207/srcversion`=`46E7EF7BA2A4F9877D0726E`；`~/dev-bin/j2dtest 64 64 11`（vendor_ping）不再超时；mode 0/1（fill/copy）与 mode 6（vendor_fill）目标区出现 `0x00ff00ff` 填充；(`/proc/interrupts` 里 `mwv207_2d0` 计数随提交增长)。
+- 若 IRQ 触发但 fill/copy 仍不写显存，则存在数据通路第二处缺口（私有 MMU/门控），需继续定位。
+- diag 参数仅调试用，生产保持 0。

@@ -2464,6 +2464,8 @@ submit 返回的 fence），属于 UMD 侧行为改动，收益依赖机器负�
   → `jmgpuDoPageFlip`(带 abort/flip 双回调) → 清 pending。
 - `jmgpuPresentCheckFlip` 只对覆盖整屏的单窗口放行，与 X 核心门禁一致。
 
+> 2026-11-20 19:1x 更新：2D bring-up 新进展见 §11.49/§11.50。自环修复（0386653A）重启后 j2dtest 仍超时；决定性定位=引擎已执行 fence sync 写（probe 扫到 0x6018/0x601c=0x553d）但 hwirq 17 从不断言，根因是 OSS fence 链从不写 vendor 的完成寄存器 0x6000。已修：append_fence 链尾补写 0x6000=seqno（新 ko 46E7EF7B，待重启验证）。
+
 **厂商 2D 命令通路（我方缺的那块）**
 - `jmgpu_garbage.c:950-975` `j9_handle_j9m_muriculate()` 收到
   `struct drm_jm_j2d_send_cmd` 直接转 `j9_handle_insurrecto(gdev->p2d,
