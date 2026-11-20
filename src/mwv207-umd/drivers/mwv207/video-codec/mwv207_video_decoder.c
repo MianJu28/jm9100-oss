@@ -389,6 +389,8 @@ mwv207_video_decoder_destroy(struct pipe_video_codec *decoder)
    MWV207_LOG(MWV207_LEVEL_LOG, "\n");
    struct mwv207_video_decoder *dec = mwv207_video_dec(decoder);
    mwv207_video_cs_release(&dec->cs);
+   free(dec->jpeg_pad_cache);
+   dec->jpeg_pad_cache = NULL;
    mwv207_video_dec_destroy(dec->decoder);
    dec->decoder = NULL;
    int i = 0;

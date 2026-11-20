@@ -61,6 +61,16 @@ struct mwv207_video_decoder {
    bool frame_skipped;
    bool frame_failed;
 
+   /* JPEG 补零码流缓存（docs §11.43.6）：看图/幻灯片/ffmpeg -loop 1 这类
+    * “同一帧反复提交”的场景，没必要每帧都把整段 ECS 重新 Huffman 解/编码
+    * 一遍。key = 源 ECS 的 CRC32 + 长度 + 尺寸；命中就直接复用。
+    * MWV207_JPEG_NOPADCACHE=1 关闭（回归/排查用）。 */
+   void *jpeg_pad_cache;
+   uint32_t jpeg_pad_cache_len;
+   uint32_t jpeg_pad_cache_crc;
+   uint32_t jpeg_pad_cache_src_len;
+   uint32_t jpeg_pad_cache_w, jpeg_pad_cache_h;
+
    struct mwv207_video_cs cs;
 
    union {

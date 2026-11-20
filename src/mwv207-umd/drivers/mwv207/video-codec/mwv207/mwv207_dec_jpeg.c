@@ -17,6 +17,7 @@
 #include "mwv207_dec_ppu.h"
 #include "mwv207_video_dec.h"
 #include "mwv207_video_buffer.h"
+#include "util/crc32.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
 #include <stdio.h>
@@ -25,6 +26,10 @@
 
 /* 流缓冲尾部零填充：吸收 128 对齐导致的越界 MCU 读 */
 #define JPEG_STREAM_PAD (8u * 1024u)
+
+/* Huffman 快表位数（§11.43.6）。补零要把整帧 ECS 解一遍再重发，最快的码字
+ * 用查表一次拿走；更长的码字（JPEG 允许到 16 位）才退回逐位比较。 */
+#define JPEG_HUFF_LUT_BITS 10
 
 #define JPEG_AUX_SIZE 544
 #define JPEG_AC_SIZE  162
@@ -306,6 +311,10 @@ struct jpeg_vlc {
    int32_t maxcode[18];
    int32_t valptr[17];
    const uint8_t *vals;
+   /* JPEG_HUFF_LUT_BITS 位快表：lut_len[idx] != 0 表示“接下来的码字长度”，
+    * lut_sym 是符号。只收录长度 <= JPEG_HUFF_LUT_BITS 的码字。 */
+   uint8_t lut_len[1u << JPEG_HUFF_LUT_BITS];
+   uint8_t lut_sym[1u << JPEG_HUFF_LUT_BITS];
 };
 
 struct jpeg_vlc_enc {
@@ -345,14 +354,26 @@ jpeg_bits_in_get(struct jpeg_bits_in *b)
    return (int)((b->acc >> b->nacc) & 1u);
 }
 
+/* 一次取 n 位（原来的逐位实现是补零里最热的一段）。acc 的低 nacc 位就是
+ * 接下来要读的比特，所以直接移位一次到位。 */
 static uint32_t
 jpeg_bits_in_getn(struct jpeg_bits_in *b, int n)
 {
-   uint32_t v = 0;
+   if (n <= 0)
+      return 0;
+   while (b->nacc < n && b->p < b->end)
+      jpeg_bits_in_fill(b);
+   if (b->nacc < n) {
+      /* 位不够（码流被标记截断）：把剩余位吐出来并把流标记成错误 */
+      uint32_t v = b->nacc > 0 ? (b->acc & ((1u << b->nacc) - 1u)) : 0u;
 
-   while (n-- > 0)
-      v = (v << 1) | (uint32_t)jpeg_bits_in_get(b);
-   return v;
+      v <<= (n - b->nacc);
+      b->nacc = 0;
+      b->err = true;
+      return v;
+   }
+   b->nacc -= n;
+   return (b->acc >> b->nacc) & ((n >= 32) ? 0xffffffffu : ((1u << n) - 1u));
 }
 
 static void
@@ -406,6 +427,27 @@ jpeg_vlc_build_dec(struct jpeg_vlc *t, const uint8_t *cnt, const uint8_t *vals)
       code <<= 1;
    }
    t->maxcode[17] = 0x7fffffff;
+
+   /* 建快表：长度 l <= JPEG_HUFF_LUT_BITS 的码字 c 覆盖
+    * [c << (BITS-l), (c+1) << (BITS-l)) 这一段索引。 */
+   memset(t->lut_len, 0, sizeof(t->lut_len));
+   for (int l = 1; l <= JPEG_HUFF_LUT_BITS; l++) {
+      int sh = JPEG_HUFF_LUT_BITS - l;
+
+      for (int32_t c = t->mincode[l]; t->maxcode[l] >= 0 && c <= t->maxcode[l]; c++) {
+         int32_t idx = t->valptr[l] + (c - t->mincode[l]);
+
+         if (idx < 0 || idx >= 256)
+            continue;
+         int32_t base = c << sh;
+         for (int32_t j = 0; j < (1 << sh); j++) {
+            if (base + j >= (int32_t)ARRAY_SIZE(t->lut_len))
+               break;
+            t->lut_len[base + j] = (uint8_t)l;
+            t->lut_sym[base + j] = t->vals[idx];
+         }
+      }
+   }
 }
 
 static void
@@ -431,6 +473,20 @@ static int
 jpeg_huff_decode(struct jpeg_bits_in *b, const struct jpeg_vlc *t)
 {
    int32_t code = 0;
+
+   /* 快路径：够 JPEG_HUFF_LUT_BITS 位就查表（常见码字一下就命中）。 */
+   if (b->nacc < JPEG_HUFF_LUT_BITS)
+      jpeg_bits_in_fill(b);
+   if (b->nacc >= JPEG_HUFF_LUT_BITS) {
+      uint32_t idx = (b->acc >> (b->nacc - JPEG_HUFF_LUT_BITS)) &
+                     ((1u << JPEG_HUFF_LUT_BITS) - 1u);
+      uint8_t l = t->lut_len[idx];
+
+      if (l) {
+         b->nacc -= l;
+         return t->lut_sym[idx];
+      }
+   }
 
    for (int l = 1; l <= 16; l++) {
       code = (code << 1) | jpeg_bits_in_get(b);
@@ -598,6 +654,67 @@ jpeg_pad_ecs(struct mwv207_jpeg_desc *d, const uint8_t *ecs, uint32_t ecs_len,
 fail:
    free(out.buf);
    return NULL;
+}
+
+/* 补零 + 缓存（docs §11.43.6）。
+ *
+ * 补零是 CPU 侧重编码（整帧 Huffman 解一遍再按新列数重新序列化，1366×768
+ * 每帧约 4 ms）。而最常见的使用场景恰好是“同一张图反复提交”——看图、
+ * 幻灯片、ffmpeg -loop 1 压测都是同一个 ECS 一遍遍送来。所以按
+ * (CRC32, 长度, 宽高) 记一份上一次的结果，命中就直接拿来用。
+ *
+ * CRC32 一次扫描约 1 GB/s（75 KB 的 1366×768 不到 0.1 ms），比重新补零便宜
+ * 一两个数量级；真实视频流每帧内容都不同，只会多出这一次扫描的开销。
+ *
+ * 返回值：命中时返回内部缓存（*owned = false，调用者不能 free）；
+ * 未命中时返回新分配的缓冲（*owned = true）。失败返回 NULL。
+ */
+static uint8_t *
+jpeg_pad_ecs_cached(struct mwv207_video_decoder *decoder,
+                    struct mwv207_jpeg_desc *d, const uint8_t *ecs,
+                    uint32_t ecs_len, uint32_t *out_len, bool *owned,
+                    bool *hit)
+{
+   bool use_cache = !debug_get_bool_option("MWV207_JPEG_NOPADCACHE", false);
+   uint32_t crc = 0;
+
+   *owned = true;
+   *hit = false;
+   if (use_cache) {
+      crc = util_hash_crc32(ecs, ecs_len);
+      if (decoder->jpeg_pad_cache &&
+          decoder->jpeg_pad_cache_crc == crc &&
+          decoder->jpeg_pad_cache_src_len == ecs_len &&
+          decoder->jpeg_pad_cache_w == d->width &&
+          decoder->jpeg_pad_cache_h == d->height) {
+         *out_len = decoder->jpeg_pad_cache_len;
+         *owned = false;
+         *hit = true;
+         return decoder->jpeg_pad_cache;
+      }
+   }
+
+   uint8_t *buf = jpeg_pad_ecs(d, ecs, ecs_len, out_len);
+   if (!buf)
+      return NULL;
+
+   if (use_cache) {
+      void *n = realloc(decoder->jpeg_pad_cache, *out_len);
+      if (n) {
+         decoder->jpeg_pad_cache = n;
+         memcpy(n, buf, *out_len);
+         decoder->jpeg_pad_cache_len = *out_len;
+         decoder->jpeg_pad_cache_crc = crc;
+         decoder->jpeg_pad_cache_src_len = ecs_len;
+         decoder->jpeg_pad_cache_w = d->width;
+         decoder->jpeg_pad_cache_h = d->height;
+      } else {
+         /* 缓存分配失败不影响正确性，下次重新补零即可 */
+         free(decoder->jpeg_pad_cache);
+         decoder->jpeg_pad_cache = NULL;
+      }
+   }
+   return buf;
 }
 
 /* 厂商实测的 JPEG 寄存器序列（tools/vendor-capture/vendor-jpeg-regs.txt，
@@ -824,6 +941,7 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
     * 让上层（VA 前端）拒绝掉这个尺寸、回落软件解码。 */
    uint8_t *pad_buf = NULL;
    uint32_t pad_len = 0;
+   bool pad_owned = false;
    if (!whole) {
       uint32_t hmax = 1, per_col = 8, mcux, cols_h, cols_px, out_y_stride;
       unsigned i;
@@ -845,7 +963,9 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
           * 第一行之后整体错行（可能还触发 STRM_CORRUPTED + TDR）。 */
          if (!debug_get_bool_option("MWV207_JPEG_NOPAD", false) &&
              out_y_stride >= cols_px) {
-            pad_buf = jpeg_pad_ecs(d, base + d->ecs_offset, ecs_len, &pad_len);
+            bool hit = false;
+            pad_buf = jpeg_pad_ecs_cached(decoder, d, base + d->ecs_offset,
+                                          ecs_len, &pad_len, &pad_owned, &hit);
             if (pad_buf)
                ecs_len = pad_len;
          }
@@ -879,7 +999,8 @@ mwv207_dec_jpeg_set_regs(struct mwv207_video_decoder *decoder,
    }
    memcpy(st->stream->virtual_addr,
           pad_buf ? pad_buf : (base + (whole ? 0 : d->ecs_offset)), ecs_len);
-   free(pad_buf);
+   if (pad_owned)
+      free(pad_buf);
    pad_buf = NULL;
    memset((char *)st->stream->virtual_addr + ecs_len, 0,
           st->stream_size - ecs_len);
