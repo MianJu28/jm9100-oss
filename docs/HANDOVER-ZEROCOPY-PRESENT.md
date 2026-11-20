@@ -3822,3 +3822,84 @@ BAR2 里 dst BO 一个字节都没变（dst 预填哨兵 `0x11111111`，提交�
 - KMD srcversion `FC88973BEE33877D69CB26B`（vendor 门铃，§11.51），未改码
 - git HEAD `45017e0`，工作树干净
 - 探针源码在 `/vol1/1000/Projects/jm9100-oss-work/crashfix/`（j2d_work.c 为 fill 成功版）
+
+### 11.53 2D 引擎固化：fill/copy 命令生成库 + 地址相位约束（2026-11-20 晚）
+
+§11.52 把 fill 打通、并解出地址解码公式之后，这一节把"能跑"变成"能复用"：
+把命令生成逻辑固化成 `tools/j2d/mwv207_2d.{h,c}`，补齐两处此前只在探针里硬编码的
+约束，并给出真实吞吐（结论与预期相反，见 11.53.5）。
+
+**11.53.1 库接口**
+
+```c
+struct mwv207_2d_surface { uint32_t gpu_addr, stride, width, height, format; };
+
+uint32_t mwv207_2d_phase(uint32_t stride);                     /* 相位 = 0x40*(stride/64)^2 */
+int mwv207_2d_delta(uint32_t stride, uint32_t bo_off, uint32_t *delta);
+int mwv207_2d_encode(const struct mwv207_2d_surface *s,
+                     uint32_t *addr_word, uint32_t *desc_word);
+int mwv207_2d_build_fill(const struct mwv207_2d_surface *dst, uint32_t color,
+                         uint32_t *cmds, int max_words);       /* 16 字 */
+int mwv207_2d_build_copy(const struct mwv207_2d_surface *dst,
+                         const struct mwv207_2d_surface *src,
+                         uint32_t width, uint32_t height,
+                         uint32_t *cmds, int max_words);       /* 26 字 */
+```
+
+`build_*` 只生成命令流，提交仍走 `DRM_IOCTL_MWV207_SUBMIT(engine_type=3)`；
+`encode` 负责把 `(gpu_addr, stride)` 翻译成命令里的地址字与描述字。
+
+**11.53.2 两处新约束（都是探针里踩到才发现的）**
+
+1. **op 字高 16 位是高度，不是"操作类型码"**。§11.52 把 copy 的第三/第六操作数
+   `0x00890012` 里的 `0x0089` 当作必需的类型码，并用它做全尺寸扫描——那只是巧合：
+   厂商抓包样本的高度正好是 `0x89`（137 行）。64×64 的图上"137 > 64"所以看不出来，
+   直到 1920×1080 只被拷贝了 137 行才暴露（校验 263040/2073600）。
+   正确形式是 `op_word = (height << 16) | width`。
+2. **地址必须满足相位约束 `addr ≡ 0x40*(stride/64)^2 (mod 0x400)`**。`lo` 提供
+   64 KB 步进、`d` 提供 0x400 步进，因此可表达的地址只有 1/1024 的相位。
+   `mwv207_2d_encode()` 对不满足的地址返回 -1（早先 800×600 的探针就报过
+   `fill encode FAIL`）。修法不是强求 BO 对齐，而是 `mwv207_2d_delta()` 在 BO 内
+   让出 `delta = (phase - bo_off) & 0x3ff` 字节——BO 多留 4 KB 即可。
+
+**11.53.3 时序约束（写进库注释）**
+
+`fence` 完成 **不等于** 引擎写缓冲已排空到 DRAM。CPU 侧（BAR2 直读或 GEM mmap）
+读结果前必须留 ≥20 ms，否则会看到部分写入。同一现象在 §11.52 里表现为"连跑 6 次
+有 4087/4090/4096 的抖动"，加 `usleep(20000)` 后 6/6 全对。纯 GPU 消费链
+（后续 3D/2D 命令按序执行）不受影响。
+
+**11.53.4 回归**
+
+新增 `tests/j2d-copy/check.sh`（1.7 s）：64×64 / 800×600 / 1920×1080 / 2560×1440
+四个尺寸，fill 与 copy 各校验一次，判据全部走 **BAR2 直读**（GEM mmap 读回会被
+CPU cache 骗过）。四个尺寸当前全部 OK。
+
+判据扫描做了优化：BO 用 `alignment=0x10000` 创建，起点必在 64 KB 边界上，所以
+按 64 KB 步进扫 BAR2 即可——按 4 字节步进要读满 256 MB，回归脚本从 3 分 13 秒降到
+1.7 秒。
+
+**11.53.5 吞吐：2D 拷贝比 PE 拷贝更慢（与直觉相反）**
+
+`tests/j2d-copy/j2d_bench.c`（fill 与 copy 各跑 100–300 次，fence 等待计时）：
+
+| 尺寸 | fill | copy（等效带宽） | PE `copy_image` 基线（§性能） |
+|---|---|---|---|
+| 800×600 | 0.099 ms / 19.3 GB/s | 0.254 ms / **7.6 GB/s** | 0.215 ms / 8.9 GB/s |
+| 1920×1080 | 0.409 ms / 20.3 GB/s | 1.060 ms / **7.8 GB/s** | 0.881 ms / 9.4 GB/s |
+| 2560×1440 | 0.857 ms / 17.2 GB/s | 1.915 ms / **7.7 GB/s** | — |
+
+（copy 的"等效带宽"按写出的字节数计；读+写合计约 15.5 GB/s。）
+
+结论：**2D 引擎的 fill 很快（20 GB/s），但 copy 只有 7.8 GB/s，低于 3D/PE 通路
+`mwv207_copy_image` 的 9.4 GB/s**。所以 `docs/HANDOVER-2D.md` 里"用 2D 替代
+present 整帧拷贝"这个设想，即便数据通路已打通也不成立——方向反了，PE 拷贝本来就更快。
+2D 真正的价值在 fill（清屏、纯色填充、遮罩生成）这类"不需要读源"的操作。
+
+**11.53.6 边界**
+
+- 只支持 32bpp 线性面（`MWV207_2D_FMT_32BPP = 0xf0`）；8bpp/16bpp 的格式码未验证。
+- `stride` 必须是 64 的倍数，否则 `encode` 返回 -1。
+- copy 支持同 stride 的整块搬运；带 x/y 偏移的子矩形未验证。
+- 地址相位约束使 BO 内最多浪费 0x3ff 字节，调用方需多留 4 KB。
+- 2D 与 3D 共用调度器实体但队列独立（`engine_type=3`），跨引擎顺序性依赖 fence。
