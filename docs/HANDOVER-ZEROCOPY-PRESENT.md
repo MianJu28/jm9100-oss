@@ -3545,3 +3545,37 @@ CPU 跑满 io.flutter.rast、RSS 340–360MB），日志尾部固定一行
   可能略降。根治需 `<6.13` 内核改 DMA mask / TT range 设计或应用减少整屏 BO 驻留。
 - 尚未实机 soak 验证（需用户装 payload-53 + 重启）；本节只记录到"已编译、已暂存、
   载荷已备、sim 正常"的程度，实机结果待补。
+
+**11.46.6 实机验证（2026-11-20 17:0x，用户装 payload-53 + 重启后）**
+
+用户执行 `sudo ./switch-mwv207.sh umd install` + 重启后，逐项核对：
+
+| 项 | 期望 | 实测 | 结论 |
+|---|---|---|---|
+| 运行 KMD srcversion | `2B55D62089142527F0F4650` | `2B55D62089142527F0F4650` | ✅ 生效 |
+| mem_info_vram_total/used | 2GiB / 合理占用 | 2147483648 / 280829952 | ✅ |
+| mem_info_gtt_total/used | 2GiB / 小 | 2147483648 / 65536 | ✅ |
+| DRI md5 | `df1878c5b069…` | `df1878c5b069e5507ed97492d05c2761` | ✅ payload-53 |
+| VA md5 | `9a393ffefe2b…` | `9a393ffefe2b3b0230a44f62743586ac` | ✅ payload-53 |
+| GL renderer / 戳 | MWV207 / git-b7cf4a5085 | MWV207, OpenGL 4.0, git-b7cf4a5085 | ✅ |
+| glmark2 offscreen build | 无崩溃 | 4999 分 / 5000 FPS, flush avg 9.6us | ✅ |
+| tests/jpeg-width/check.sh | 16 宽度 + DRI 全 PASS | 全 PASS（66–74 dB） | ✅ |
+| VP9/H.264/H.265 硬解 md5 | 与软解一致 | 三者全 MATCH（a79a5bca…/a02c627f…/a337d5aa…） | ✅ |
+
+**PureLive ≥2 分钟 soak（关键验证，脚本 `/tmp/soak_verify.sh`，70 个采样点 × 3s = 210s）**：
+
+- `start 16:59:41` → `end 17:03:12`，全程 210 秒，进程 `alive=1` 始终存活。
+- **`bo_fail=0`、`playback_stall_timeout=0` 全程为零**——修复前分别在 57s / 104s 崩溃，
+  这次跑满 3.5 分钟无任何 `failed to create bo`。
+- 关键机制得到直接证实：GTT 用量稳定在 **~908MB**（修复前冲到 1.82GB 见顶），
+  VRAM 用量升到 **~674MB 峰值 825MB**——溢出的 BO 确实落进了独立的 VRAM 池，
+  不再把 DMA32/TT 池顶到硬天花板。RSS 稳定 345MB。
+- 日志尾部仅有既有的 GDBus portal / `glBindTexture(non-gen name)` 噪声（与显卡驱动无关，
+  修复前也存在），flush 提交持续正常（16us 级）。
+
+鉴于修复前失败是间歇性的（三次点房间 2 存活 30s / 1 崩），又连跑了第二轮 soak 确认：
+
+- 第二轮 `start 17:03:54` → `end 17:07:25`，同样 70 点 × 3s = 210s，
+  `bo_fail=0`、`stall=0`、`alive=1` 全程，无任何崩溃标记。
+- 两轮 GTT 峰值分别 ~908MB / ~735MB（修复前 1.82GB），VRAM 峰值 ~825MB / ~907MB，
+  RSS 稳定 340–345MB。两轮共 7 分钟无一次 `failed to create bo`，修复确认有效。
