@@ -1898,6 +1898,8 @@ RESULT: PASS
 
 回归：`gl-regression` **8/8**（glmark2 902，当时有桌面负载）、`vp9-regression` **20/20**。
 
+> **2026-11-20 18:3x 更新（2D waitlink 自环）**：2D 引擎"执行命令流但不写显存"的定位推进到确证根因——diag 实证引擎跑完启动链停在 wait 后越过链尾停机，新作业 fence sync 永不写入、每 2s TDR。对照 vendor 5.10 `mwv207_pipe_2d.c` 源码发现 OSS 的 `pipe_2d_append_wl()`/`pipe_2d_start()` 把 vendor 的 waitlink **自环**（`{wait, nop, link, 自指地址}`）错误"收敛"成全 NOP，导致 `pipe_2d_wtol()` patch 一个引擎早已离开的位置，唤不醒。已恢复自环（提交 `3fdc1b0`），新 KMD `srcversion=0386653AA4F209FF2EF0D44` 已 stage+刷 initrd，待重启后用 `j2dtest` 验证 fill/copy 是否写显存（详见 HANDOVER-ZEROCOPY-PRESENT §11.49）。GTT/VRAM BO 都超时、TOP 寄存器与厂商一致、DDX 无 MMIO 门控写 ⇒ 已排除 BO 域、TOP 配置、DDX 门控三条假设。
+
 ### 2D 引擎：已能执行命令流，但 draw op 不产生写（2026-11-16）
 
 之前记录的"2D 引擎提交成功但硬件不执行"已经推进一大步：**waitlink 链能被引擎真正执行**，

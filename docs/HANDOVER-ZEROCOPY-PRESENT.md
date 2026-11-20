@@ -3644,3 +3644,35 @@ return ttm_pool_alloc(&jdev->bdev.pool, ttm, ctx);
 - 待用户重启后验证：`cat /sys/module/mwv207/srcversion` 应为 `A7B6D84352CE33786B031BA`；xdotool 交互压测（反复打开设置页/点房间）确认不再卡顿。
 - 阈值可调：若仍有偶发卡顿，可 `echo 600 > /sys/module/mwv207/parameters/gtt_spill_mb`（或 modprobe 参数）降低 TT 上限、更早分流；若 VRAM 压力过大则调高。0=退回旧行为。
 - 本修复不扩大 GTT 硬顶（硬件 32 位 PTE/DMA32 缺失决定 ~1.8GB），只在 TT 高水位时改变新 BO 的 placement 优先级；VRAM 池 ~2GB 但与显示/其他客户端共享。
+
+### 11.49 2D 引擎 bring-up：恢复 waitlink 自环 link（引擎跑完启动链后唤不醒）（2026-11-20 18:3x）
+
+**11.49.1 现象与定位（纯静态 + diag，未做会冻结桌面的复位实验）**
+- 2D 引擎一直"能执行命令流但不写显存"：sync 寄存器写入正常（启动链 sync=0x5555）、adstat=0x400（2DBUSY 置位），但 fill/copy 目标区全 0。
+- 本轮 `tests/j2d-copy/j2dtest.c` 探针（IOCTL_CREATE + GEM_MMAP CPU 读回；engine_type=3、FENCE_FD_OUT、poll 5s）确认 GTT BO 与 VRAM BO **都超时**（排除 BO 域/地址空间假设）。
+- 驱动 `module_param diag` 是决定性工具：diag=1 跑 ping，启动链 sync 写执行了，但**每个新提交的 fence sync 值从未写入**、adstat=0、每 2s 一次 TDR `job from 'j2dtest' to 'mwv207_2d0', timed out!`；diag=2（CMDADDR 直接指向描述符、绕过 waitlink 链）新链仍不执行。⇒ 与链格式/CMDADDR 编码/BO 域无关，**引擎跑完启动链停在 wait 后无法恢复取指**。
+- 反汇编 DDX `jmgpuFlush2dCmd`（0x14a74）确认它只调 `drm_jmgpu_j2d_send_cmd`，不做 MMIO 门控写 ⇒ 排除"DDX 提交前 mmap 写门控寄存器"假设。TOP 寄存器（0x9B0000–0x9B0104）厂商栈与 OSS 栈几乎完全一致（唯一差异 0x9B0048 复位状态位）⇒ 排除 TOP 配置差异。
+
+**11.49.2 根因：vendor 的 waitlink 自环被历史错误"收敛"掉了**
+- 对照 vendor 5.10 `ref/kernel-5.10/.../mwv207_pipe_2d.c`（源码铁证）：
+  - `pipe_2d_append_wl()` = `{0x88000000(wait), 0x80000000(nop), 0x89000000(link), pipe_2d_gpu_addr(wait)(自指)}` —— link 跳回 wait 自己形成**自环**，引擎永远停在 waitlink 循环里"待命"。
+  - `pipe_2d_wtol()` patch `pos[0]=0x89000000`、`pos[1]=新链 gpu 地址`，引擎立刻从自环跳到新链；vendor `pipe_2d_start()` 的启动链尾也是同样的自环（start 也调 append_wl）。
+- OSS 当前 `pipe_2d_append_wl()` 与 `pipe_2d_start()` 的尾部被历史注释"旧实现多写了 0x89000000+自指地址，与厂商布局不符，已按厂商形态收敛"改成了全 NOP。**这与 vendor 源码直接矛盾，是自环被错误删除**：引擎跑过 wait 后越过链尾停机，`wtol` patch 一个引擎早已离开的位置 → 唤不醒。diag 现象（启动链 sync 写了、新作业 sync 永不写、adstat=0）与"引擎跑飞停机"完全吻合。
+
+**11.49.3 修复：恢复 vendor 自环 link（两处）**
+- `src/kernel-6.6/mwv207_pipe_2d.c`：
+  1. `pipe_2d_append_wl()` 尾部恢复 `{0x88000000, 0x80000000, 0x89000000, pipe_2d_gpu_addr(wait)}`；
+  2. `pipe_2d_start()` 的启动链尾部同样恢复自环（用局部 `u32 *wait = p` 取地址，避免 `p` 同表达式读写未定义行为）；
+  3. 同步修正两处注释（不再宣称"与厂商布局不符"）。
+- 未动 `pipe_2d_wtol()`（其 patch 逻辑本就与 vendor 一致：先写 addr、barrier、再写 link、kick）。
+
+**11.49.4 构建与部署状态**
+- KMD 编译通过（仅既有 `pipe_2d_mmu_enable` 未使用 warning）；新模块 `srcversion=0386653AA4F209FF2EF0D44`（旧 A7B6D843…）。
+- 已用 `switch-mwv207.sh kmd stage` 暂存：装到 `/lib/modules/6.6.159-arm64-desktop-hwe/updates/dkms/mwv207.ko` + 同步 DKMS 1.0.0 + depmod；update-initramfs 又见 dracut-install cp 139（既有问题），但 `unmkinitramfs` 确认 initrd 内嵌 ko srcversion=0386653AA4F209FF2EF0D44。**当前运行仍 A7B6D843…，重启后生效**。
+- UMD 未改，仍 payload-53（DRI df1878c5b069… / VA 9a393ffefe2b…）。
+- 提交：`3fdc1b0 kmd: 恢复 2D waitlink 自环 link, 修复引擎跑完启动链后唤不醒`。
+
+**11.49.5 待验证与边界**
+- 待用户重启后验证：`cat /sys/module/mwv207/srcversion` 应为 `0386653AA4F209FF2EF0D44`；`~/dev-bin/j2dtest 64 64 6`（vendor_fill）与 mode 0/1（fill/copy）不再 5s 超时、目标区出现 0x00ff00ff 填充。
+- 2D 数据通路是否还有第二处缺口（如私有 MMU/门控）需验证后才知道；本修复针对的是"引擎跑飞停机"这一已确证根因。
+- diag 参数（`/sys/module/mwv207/parameters/diag`）仅调试用，默认 0，生产保持 0。
