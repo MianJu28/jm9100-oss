@@ -53,12 +53,32 @@ verify_links() {
    info "构建路径校验通过（含 FIX 标记的文件: $n）"
 }
 
+# Mesa 前端（非 drivers/mwv207）的补丁不在本仓库树里，只能靠 patch 落到
+# ref/oh-mesa 那棵被 .gitignore 掉的上游树上。这里按 marker 判断是否已打，
+# 避免重复 patch 变成 "Reversed (or previously applied) patch detected"。
+# 目前只有一支：VA-API 在 vaCreateContext 阶段拒绝 MCU 列数不满足 8 对齐的
+# JPEG 宽度（见 patches/mesa/0001-va-jpeg-width-reject.patch、docs §11.42）。
+ensure_mesa_patches() {
+   local marker='FIX(jm9100-oss): MWV207 的 JPEG 硬解只认'
+   local f="$MESA/src/gallium/frontends/va/context.c"
+   [ -f "$f" ] || die "找不到 VA 前端源码: $f"
+   if grep -qF "$marker" "$f"; then
+      info "Mesa 前端补丁已在（VA JPEG 宽度拒绝）"
+      return 0
+   fi
+   local p="$W/patches/mesa/0001-va-jpeg-width-reject.patch"
+   [ -f "$p" ] || die "找不到补丁: $p"
+   ( cd "$MESA" && patch -p1 < "$p" ) || die "打 Mesa 前端补丁失败: $p"
+   grep -qF "$marker" "$f" || die "补丁打完后仍看不到 FIX 标记，patch 可能静默失败"
+   info "已打 Mesa 前端补丁: VA JPEG 宽度拒绝"
+}
+
 cmd=${1:-build}
 case "$cmd" in
    relink)  relink; verify_links ;;
-   check)   verify_links ;;
+   check)   verify_links; ensure_mesa_patches ;;
    build)
-      relink; verify_links
+      relink; verify_links; ensure_mesa_patches
       [ -d "$BUILD" ] || die "构建目录不存在: $BUILD（先按 docs/api/00-ARCHITECTURE.md 配置 meson）"
       ninja -C "$BUILD"
       info "产物: $BUILD/src/gallium/targets/dri/libmwv207_dri.so"

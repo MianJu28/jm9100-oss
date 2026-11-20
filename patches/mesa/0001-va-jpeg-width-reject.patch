@@ -1,0 +1,42 @@
+diff --git a/src/gallium/frontends/va/context.c b/src/gallium/frontends/va/context.c
+index 59ea6bd..a2ba443 100644
+--- a/src/gallium/frontends/va/context.c
++++ b/src/gallium/frontends/va/context.c
+@@ -26,6 +26,8 @@
+  *
+  **************************************************************************/
+ 
++#include <stdlib.h>
++
+ #include "pipe/p_screen.h"
+ #include "pipe/p_video_codec.h"
+ #include "util/u_memory.h"
+@@ -361,6 +363,28 @@ vlVaCreateContext(VADriverContextP ctx, VAConfigID config_id, int picture_width,
+             FREE(context);
+             return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+          }
++
++         /* FIX(jm9100-oss): MWV207 的 JPEG 硬解只认“8 个 MCU 列一组”的宽度。
++          *
++          * 硬件按 ceil(w/128)*8 个 MCU 列扫码流，而 JPEG 流里实际只有
++          * ceil(w/16) 列；两者不等时硬件要么报 JMDEC_DEC_STRM_CORRUPTED
++          * +2s TDR，要么解出错位图像（宽度 320/448/1366… 全部命中，256/384/
++          * 1920 正确）。成功条件：ceil(w/16) % 8 == 0，即 w ∈ (128m-16, 128m]。
++          *
++          * 这里在 vaCreateContext 阶段就拒绝（ffmpeg 的 hwaccel 初始化正好
++          * 在这一步创建 VAContext），客户端会退回软件解码：
++          *   "Failed setup for format vaapi: hwaccel initialisation returned error."
++          * 若推迟到 vaBeginPicture 再报错，ffmpeg 不会回落，只会解码失败。
++          *
++          * 硬件能力问题，不是本前端的问题：本树只构建 mwv207 这一套视频驱动。
++          * 调试时可用 MWV207_JPEG_ALLOW_MISALIGNED=1 强行走硬解看坏图。
++          */
++         if (config->profile == PIPE_VIDEO_PROFILE_JPEG_BASELINE &&
++             (DIV_ROUND_UP(picture_width, 16) % 8) != 0 &&
++             !getenv("MWV207_JPEG_ALLOW_MISALIGNED")) {
++            FREE(context);
++            return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
++         }
+       }
+       context->templat.profile = config->profile;
+       context->templat.entrypoint = config->entrypoint;

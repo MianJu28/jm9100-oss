@@ -93,7 +93,7 @@ modinfo /lib/modules/…/updates/dkms/…    -> srcversion 0EFB7F4433EA5311B08E8
 | 5 | KMD | 只剩 N10（决定只文档化） | K9-① 已核实为与厂商一致（非缺陷）；N10 改为只记录 | 本文 §2.3 |
 | 6 | 切换脚本 | **vendor 态端到端已实跑（2026-11-13）** | 两次切栈（`stack vendor` 跑 `tools/perf-suite.sh vendor` 与 kprobe 抓寄存器、`stack oss` 切回）均成功，`/run/mwv207-stack-result` 与 `lsmod` 正确；热切换仍不可行（模块 refcnt 恒 2），脚本会自动走重启释放 | `switch-mwv207.sh` / §5 |
 | 7 | 打包 | **DKMS 一致性警告（2026-11-13 已修）** | 根因是 `kmd stage` 只覆盖 `/lib/modules/$KVER/updates/dkms/mwv207.ko`，而 `dkms status` 拿它和 `/var/lib/dkms/mwv207-oss/1.0.0/$KVER/$arch/module/mwv207.ko` 比较。现在 `kmd_place_module()` 会把同一份字节同步写进 DKMS 构建产物目录（目录不存在时跳过），status 保持干净；`tools/dkms-sync.sh` 仍可用于全量重建 | §2.1、§5 |
-| 8b | 功能/UMD | **JPEG baseline 解码：厂商 DEC 窗口全文已取到，`0x008` 差异也试完，仍 `STRM_CORRUPTED`（2026-11-13 15:35 收口）** | 厂商 `vainfo` 有 `VAProfileJPEGBaseline : VAEntrypointVLD` 且 `ffmpeg -hwaccel vaapi -i t1080.jpg` 成功出图（输出 limited range）；我方实现让 DEC 进 `DEC_ERROR_INT` + 2 s TDR、输出面零字节。寄存器编程细节问题，有厂商输出可做基准 | 本文 §4「JPEG baseline 解码调研」 |
+| 8b | 功能/UMD | **JPEG baseline 解码：✅ 已打通（2026-11-20，`e9d5386`），仅剩宽度边界 → 已改为「非 128 像素粒度宽度回落软解」（2026-11-20，§11.42）**（本节 2026-11-13 的 `STRM_CORRUPTED` 结论已作废） | 厂商 `vainfo` 有 `VAProfileJPEGBaseline : VAEntrypointVLD` 且 `ffmpeg -hwaccel vaapi -i t1080.jpg` 成功出图（输出 limited range）；我方实现让 DEC 进 `DEC_ERROR_INT` + 2 s TDR、输出面零字节。寄存器编程细节问题，有厂商输出可做基准 | 本文 §4「JPEG baseline 解码调研」 |
 | 8c | 性能/UMD | **N19：client-array 的 buffer map 每 draw 强制提交+无限等待（2026-11-13 已修并随 r32 部署验证）** | 改前 VBO 0.45 µs/draw、client arrays 26–44 µs/draw；根因是 `mwv207_transfer_map()` 对 `PERSISTENT`/`UNSYNCHRONIZED` 的写映射也按 `valid_buffer_range` 相交就等待（Mesa 的 1 MB 常量环每帧换区间，恒相交）。改为 CPU 管理的映射不做等待后 **0.42 µs/draw（约 60×）**，`ubosync`/`uborace` 逐帧写读校验 PASS | 本文 §4「每 draw CPU 与 present 拷贝」 |
 | 8 | 性能 | **已量化并关闭（2026-11-13）** | buffer 改放 GTT 后 `glBufferSubData` 4 MB 0.30 ms（12.9 GB/s）、`glMapBufferRange` 读 0.33 ms；create（写入）路径本身有 `mwv207_wait_resource` 等 GPU 吃完，但 glmark2 buffer/build/jellyfish 场景 A/B 无回退（655/655、1526/1522、666/686） | 本文 §4 性能 |
 | 9 | 依赖补丁 | `loader_dri3` buffer age 恒 0 只在本地 mesa 树提交 | 未推厂商镜像；重建 mesa 时需保留 | `ref/oh-mesa` `248659c` |
@@ -1734,7 +1734,7 @@ staging BO 的页面，拿到 ECS/表的确切字节。
 -f rawvideo -pix_fmt nv12 ref.raw`。JPEG 是 `yuvj420p`（full range），默认转换会
 按 limited range 处理，PSNR 从 81 dB 掉到 28 dB，极易误判成解码错误。
 
-#### 仍未解决：宽度 slack ≥ 16 的图报 STRM_CORRUPTED
+#### 宽度不是 128 像素粒度的图会解错（2026-11-20 处置：VA 前端拒绝，回落软解）
 
 硬件解码的 MCU 列数 = `ceil(w/128) × 8`，而 JPEG 流里实际 MCU 列数 = `ceil(w/16)`。
 两者不等时硬件把流读穿，报 `JMDEC_DEC_STRM_CORRUPTED`（bit1）+ 2 s TDR。
@@ -1760,6 +1760,27 @@ VAAPI 解码得到 **PSNR 35.61 dB、0 TDR** —— 证明瓶颈就是列数不�
 **可行方向**：① 逐 MCU 行插入补零 MCU（需完整 Huffman 解码才能定位行边界，
 成本高）；② 这类尺寸走软解兜底（正确性有保证，性能损失可接受，因为都是小图）；
 ③ 查厂商 UMD 对 320 宽的处理方式（厂商 1.8.0 能正确解所有尺寸）。
+
+**2026-11-20 处置（已闭环，采纳方向 ②）**：在 **Mesa VA 前端**的
+`vlVaCreateContext()`（`src/gallium/frontends/va/context.c`）里，对
+`ceil(w/16) % 8 != 0` 的 `PIPE_VIDEO_PROFILE_JPEG_BASELINE` 返回
+`VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED`；补丁
+`patches/mesa/0001-va-jpeg-width-reject.patch`，`tools/build-umd.sh` 的
+`ensure_mesa_patches()` 自动幂等 apply，逃生阀 `MWV207_JPEG_ALLOW_MISALIGNED=1`。
+拒绝点必须在 `vlVaCreateContext`：Mesa 的 decoder 是 `vlVaBeginPicture()` 才
+`create_video_codec()`，到那时 ffmpeg 已过 hwaccel 初始化、不会回落。
+
+- ffmpeg 打印 `Failed to create decode context: 19 (resolution not supported).` +
+  `Failed setup for format vaapi…` 后纯软解，输出与软解参考 **99.90 dB**（逐位一致）；
+- 对齐宽度仍硬解、质量不变：128 67.28 / 256 69.59 / 370 68.97 / 384 69.66 /
+  500 71.30 / 1920 74.17 dB（对全范围参考）；
+- 强制硬解 320（逃生阀）仍复现 7.57 dB 坏图，说明挡的正是解不对的宽度；
+- 1080p 回落代价：每帧 4.5 ms（硬解 4.1 ms），但 CPU 4.6 ms vs 1.7 ms；
+- 回归 `tests/jpeg-width/check.sh`（13 个宽度，6.2 s）全 PASS。
+
+详见 `docs/HANDOVER-ZEROCOPY-PRESENT.md` §11.42 与 `docs/HANDOFF-20261120.md` §三。
+**仍开放（可选）**：真硬解要按 MCU 行插零 MCU（方向 ①），前置是修好自写 Huffman
+解码器——256 宽（硬件解得对的样本）在 MCU 39 分量 2 处仍 `bad huffman`，bug 未定位。
 
 ### 每 draw CPU 与 present 拷贝的实测（2026-11-13 下午）：差距在 present，不在每 draw
 

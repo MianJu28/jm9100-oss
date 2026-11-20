@@ -3036,3 +3036,117 @@ BGRA 读取格式与内部格式一致，能直接命中 memcpy；RGBA 还要走
 ≈ 860 µs，剩余约 320 µs 分散在 `srcwait`（110 µs）、create、`bo_map` 与
 Mesa 的 map/unmap 开销上。再往下要动 Mesa 的 renderbuffer map 路径，收益递减。
 
+
+### 11.42 JPEG 硬解宽度边界：在 vaCreateContext 阶段拒绝，交回软件解码（2026-11-20）
+
+**11.42.1 边界：硬件按 128 像素粒度数 MCU 列**
+
+硬件 JPEG 解码器的 MCU 列数取 `ceil(w/128)*8`（`PIC_MB_WIDTH` 是 128 像素单位，再 ×8
+得 MCU 列数），而码流里实际是 `ceil(w/16)` 列。两者不等时硬件按自己的列数扫码流，
+越过每行末尾继续读 ⇒ `JMDEC_DEC_STRM_CORRUPTED`（bit1）+ 2 s TDR，或解出“第 0 行对、
+其余错位”的图（对全范围参考 PSNR 7–8 dB）。
+
+成功条件：`ceil(w/16) % 8 == 0`，即 `w ∈ (128m−16, 128m]`。
+对：128/256/370/384/500/1920；错：272/288/320/368/448/645/720/1080/1366/1600/4032。
+
+寄存器层面补不回来（`docs/HANDOFF-20261120.md` §三 的 7 组实验）：`PIC_WIDTH_IN_CBS`
+只要被写就破坏正常尺寸（256 从 69.59 → 8.63 dB），`MB_WIDTH_OFF_V0`/`PIC_MB_W_EXT`
+无效，PPU 宽度 128 对齐无效，流尾补 8 KB 零无效（JPEG 的 MCU 行优先，缺口在**每行末尾**
+而不是流末尾），`PIC_WIDTH_IN_CBS = cols_aligned*8` 让所有尺寸一起变差。
+厂商 UMD 的 `SetDecRegister` 表里 `word=4`（即 `PIC_MB_WIDTH` 所在字）的 13 个表项
+与我方完全一致，且厂商的 `jmgpu_decoder_jpeg_decode_picture` 全程**没有**写 reg 4/60/61
+⇒ 宽度字段由别处整体拼装，静态分析没找到。**按硬件能力边界处理**。
+
+**11.42.2 为什么必须拒绝在 `vaCreateContext`，不能推到 `vaBeginPicture`**
+
+ffmpeg 只在 hwaccel 初始化那一步决定是否回落：一旦看到
+`Failed setup for format vaapi: hwaccel initialisation returned error.`，它就把后续解码
+交给软解（代理实验：拿驱动不支持的 MPEG-4 触发，打印该行后软件解码成功、rc=0）。
+
+而 Mesa 的 VA 前端是**延迟**创建解码器的：
+
+- `vlVaCreateContext()`（`src/gallium/frontends/va/context.c:307`）—— ffmpeg 初始化时调用；
+- `vlVaBeginPicture()`（`src/gallium/frontends/va/picture.c:253`）→ `create_video_codec()`
+  —— 真正 `mwv207_video_codec_create()` 的地方。
+
+在 `BeginPicture` 报错，ffmpeg 只会让**这一帧**解码失败，不会回落，用户看到的是黑帧。
+所以检查必须放在 `vaCreateContext`，也就是 ffmpeg 的 hwaccel 初始化阶段。
+
+**11.42.3 实现：VA 前端按 MCU 列数拒绝**
+
+```c
+/* src/gallium/frontends/va/context.c, vlVaCreateContext()，紧跟 min/max 分辨率检查之后 */
+if (config->profile == PIPE_VIDEO_PROFILE_JPEG_BASELINE &&
+    (DIV_ROUND_UP(picture_width, 16) % 8) != 0 &&
+    !getenv("MWV207_JPEG_ALLOW_MISALIGNED")) {
+   FREE(context);
+   return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+}
+```
+
+- 补丁：`patches/mesa/0001-va-jpeg-width-reject.patch`。`ref/oh-mesa` 被主仓库 `.gitignore`
+  排除，所以 Mesa 侧改动只能以 patch 形式入库；`tools/build-umd.sh` 的
+  `ensure_mesa_patches()` 在 `build`/`check` 前按 `FIX(jm9100-oss):` marker **幂等** apply
+  （已打则跳过；patch 失败直接 die，不会带着旧库静默构建）。
+- 返 `VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED`（19）而不是 `UNSUPPORTED_RT_FORMAT`：
+  语义就是“这个尺寸不支持”，ffmpeg 会把它原样打出来
+  （`Failed to create decode context: 19 (resolution not supported).`），排障时一眼能看懂。
+- 逃生阀 `MWV207_JPEG_ALLOW_MISALIGNED=1`：强制走硬解，用来复现坏图或验证“拒绝的是宽度
+  而不是别的东西”。
+- 这个检查在 Mesa 前端的公共路径上，但本树只构建 mwv207 一套视频驱动，等价于对该硬件生效。
+
+**11.42.4 验证：`tests/jpeg-width/check.sh`（13 个宽度，6.2 s）**
+
+脚本从一张 1920×1080 的 JPEG 按宽度缩放（`scale=W:240`）后逐宽度跑三条 ffmpeg：
+硬解路径、软解参考、全范围 NV12 参考（`scale=in_range=full:out_range=full`），
+再按 `ceil(w/16) % 8` 断言分类。
+
+| w | 流里的 MCU 列 | %8 | 判定 | PSNR | 结果 |
+|---|---|---|---|---|---|
+| 128 | 8 | 0 | 硬解 | 67.28 | ok |
+| 256 | 16 | 0 | 硬解 | 69.59 | ok |
+| 320 | 20 | 4 | 回落软解 | 99.90 | ok |
+| 370 | 24 | 0 | 硬解 | 68.97 | ok |
+| 384 | 24 | 0 | 硬解 | 69.66 | ok |
+| 448 | 28 | 4 | 回落软解 | 99.90 | ok |
+| 500 | 32 | 0 | 硬解 | 71.30 | ok |
+| 645 | 41 | 1 | 回落软解 | 99.90 | ok |
+| 720 | 45 | 5 | 回落软解 | 99.90 | ok |
+| 1080 | 68 | 4 | 回落软解 | 99.90 | ok |
+| 1366 | 86 | 6 | 回落软解 | 99.90 | ok |
+| 1600 | 100 | 4 | 回落软解 | 99.90 | ok |
+| 1920 | 120 | 0 | 硬解 | 74.17 | ok |
+
+- 对齐宽度：PSNR 对全范围参考（>60 dB 门限），说明硬解质量没有回退，与交接单里
+  384 = 69.66 / 500 = 71.30 一致。
+- 非对齐宽度：`ffmpeg` 打印 `Failed to create decode context: 19 (resolution not supported).`
+  + `Failed setup for format vaapi…`，输出与软解 **99.90 dB**（逐位一致，超过 8 bit 的
+  PSNR 上限说明字节完全相同）。
+- 逃生阀：`MWV207_JPEG_ALLOW_MISALIGNED=1` 解 320 → 仍 7.57 dB 坏图，说明被拒绝的
+  确实是“解不对的宽度”，不是把能解的宽度误挡了。
+- 回归：VP9（`~/vp9-assets/cb.ivf`）与 H.264（libx264 编码的 mp4）加 `-hwaccel vaapi`
+  解码都**没有** `Failed setup` 行，仍走硬解；`vainfo` 仍列 8 个 VLD profile 且含
+  `VAProfileJPEGBaseline`；320 硬解不再触发 2 s TDR（`dmesg` 无新增 timed out）。
+
+**11.42.5 代价：回落软解的墙钟与 CPU（1080p JPEG，`-loop 1` 200 帧）**
+
+| 路径 | wall | utime+stime | 每帧 wall | 每帧 CPU |
+|---|---|---|---|---|
+| 硬解 | 0.819 s | 0.334 s | 4.1 ms | 1.7 ms |
+| 软解 | 0.909 s | 0.921 s | 4.5 ms | 4.6 ms |
+
+静态图/看图场景墙钟只差 0.4 ms/帧，回落**省掉的是 CPU 和功耗**而不是时间；
+4K 图（1920 以上才会命中对齐宽度之外的软解）软解成本会随像素数线性上涨。
+另外硬件路径那 4.1 ms 里有约 2.4 ms 在等 DEC（polling 粒度），属于另一项待优化，
+不影响本结论。
+
+**11.42.6 边界与后续**
+
+- 只有“在 hwaccel 初始化阶段创建 VAContext”的客户端会回落：ffmpeg / ffplay / mpv 都是。
+  GStreamer（`vaapidecodebin`）、Chromium 的 VA-API 路径**未验证**；ffmpeg 的
+  `-hwaccel_output_format vaapi` + 显式 `hwdownload` 组合实测会失败在
+  `Error while filtering: Function not implemented`（不是回落，是滤镜不支持）。
+- 真要硬解这些宽度只能做 ②（按 MCU 行插入零 MCU）。前置条件是修好自写的 Huffman
+  解码器：即便 256 宽（硬件解得对）它在 MCU 39 分量 2 处仍 `bad huffman`，bug 未定位。
+- 若将来碰到“拒绝后客户端不回落而是黑屏”的应用，可临时 `MWV207_JPEG_ALLOW_MISALIGNED=1`
+  恢复旧行为（代价是坏图/TDR）。
