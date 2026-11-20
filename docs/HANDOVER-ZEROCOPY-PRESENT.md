@@ -3992,6 +3992,46 @@ present 整帧拷贝"这个设想，即便数据通路已打通也不成立—�
 
 ---
 
+**11.55.8 后续修正：分流不能置 CPU_ACCESS（2026-11-21 01:3x）**
+
+重启验证时发现冷启动首次分流完全不触发：`/tmp/gtt_press`（200×8MB GTT BO）
+把 GTT 推到 1601 MB、VRAM 增量 0，而 `gtt_spill_mb=800`。加 `debug_spill`
+临时打印后拿到决定性数据：
+
+- `tt_used` 单调涨到 1.67 GB，第 101 次调用起 `used=838926336 > 838860800`
+  且 `dom=0x4` —— 判断条件全部满足，proactive 分支确实进了。
+- `spill ARMED dom=0x6 flags=0x1 vis=255MB vram_size=2048MB`：ARMED 100 次，
+  但 VRAM 增量 0 ⇒ **TTM 拿不到 VRAM，静默回落 TT**。
+- 直接 ioctl 对照（`/tmp/vram_t`，40×8MB）：
+  `dom=0x6 flags=1` → GTT +320 / VRAM +0；`dom=0x6 flags=4`（bit2）→
+  GTT +0 / VRAM +320；`dom=0x6 flags=0` → 同样 VRAM +320。
+
+根因：`mwv207_bo_placement_from_domain()`（`src/kernel-6.6/mwv207_bo.c:42-112`）
+里 VRAM placement 的 `lpfn` 依次被 `flags bit2`（4GB）、`flags bit0`
+（`visible_vram_size`）覆盖。本机 BAR2 可见窗口只有 **255 MB**，且桌面
+常驻 BO 已把它占满，所以 `bit0` 一置，VRAM placement 区间就只剩已被占满的
+255 MB → 分配失败 → TTM 按 placement 顺序静默落到 TT。
+
+修复（`src/kernel-6.6/mwv207_gem.c`，提交 `2ca97e4`）：proactive 分流时
+**清 bit0、置 bit2**，即照 `mwv207_submit.c:567-569` 提交路径给 VRAM BO
+的既有做法（`lpfn=4GB` 全 VRAM）。BO 需要 CPU 映射时由
+`mwv207_bo_fault_reserve_notify()`（`src/kernel-6.6/mwv207_ttm.c:423-470`）
+的滑动窗口搬进可见区，这条路径本来就存在且被 `mwv207_gem_fault()`
+（`mwv207_gem.c:53-69`）调用。
+
+修复后实测（`srcversion 81D3472E4E48CA5F9A39C89`，冷启动第一次压测即生效）：
+
+| spill | GTT 增量 | VRAM 增量 |
+|---|---|---|
+| 400 | +400 MB | +1200 MB |
+| 800 | +800 MB | +800 MB |
+| 1200 | +1200 MB | +401 MB |
+
+拐点精确跟随阈值，VRAM 吸收能力从 216 MB 提到 1200 MB（修复前 `bit0`
+限制下只能吃 216 MB）。PureLive soak 180 s：`gtt_peak 825→788 MB`、
+`vram_peak 812 MB`、`bo_fail=0`、`stall=0`。JPEG 16 宽度+DRI、2D 全尺寸、
+glmark2 5143 FPS、VP9/H.264/H.265 软硬 md5 全 MATCH。
+
 ### 11.54 2D 引擎的适用边界：硬件上限 19.1 GB/s，比 PE 低 23%，并发会抢带宽（2026-11-21 凌晨）
 
 §11.53 把 2D 做到 fill/copy 都能正确写显存之后，本轮把"它到底能用在哪儿"测到硬件
