@@ -4343,3 +4343,90 @@ X Present 纯路径 300×300 / 800×600 均 100 FPS、timeouts=0。
 3. `/usr/bin/time` 在本机不存在，计时用 bash 内建 `TIMEFORMAT=%U; time …`。
 4. 重启会清空 `/tmp`，JPEG 测试图（`/tmp/perf-all/*.jpg`）要重建。
 
+### 11.58 PureLive 再次卡死：内核 mmap_lock 卡死，根因指向 vfs_monitor 的 kretprobe（2026-11-21 11:5x）
+
+**11.58.1 现象（2026-11-21 11:28 现场）**
+
+用户报 "purelive 又打开就卡了"。实测：桌面完全无响应（`xdpyinfo -D :4` → `unable to display ":4"`），
+`load average` 从 2.97 一路涨到 19.02，D 状态进程 17 个（除 Xorg 与 `dec_polling` 外全是 `pgrep`/`ps`/`wc`）。
+
+- Xorg（pid 960）状态 **D**，栈恒为：
+  `rwsem_down_write_slowpath+0x1e4/0x744 → down_write_killable → __vm_munmap+0x80/0x188 → __arm64_sys_munmap`
+  （syscall 215 = munmap，args `0xffff8f899000 0x7f8000`）⇒ **卡在 mmap_lock 的写锁上**。
+- 所有 `pgrep`/`ps` 也是 D，栈为
+  `rwsem_down_read_slowpath → down_read_killable → __access_remote_vm → get_mm_cmdline → proc_pid_cmdline_read`
+  ⇒ 它们是被同一个 mmap_lock 卡住的**旁观者**，不是原因。
+- `pure_live` 本身**没崩**：pid 57161 状态 S、wchan `do_poll.constprop.0`（在等 GPU fence），15 个线程。
+
+**11.58.2 与驱动无关的证据**
+
+| 检查 | 结果 | 结论 |
+|---|---|---|
+| GPU 引擎 `0x96c100` (adstat) | `0x00000000` 空闲 | 引擎没挂死 |
+| `0x96c200` / `0x96c800` / `0x968000` / `0x96cc00` | `0x20004000` / `0x1` / `0x1` / `0x1` | ring 状态正常 |
+| `mem_info_vram_used` | 808 628 224 (771 MB) / 2048 MB | 显存没爆 |
+| `mem_info_gtt_used` | 841 715 712 (803 MB) | 刚过 800 MB 分流阈值，正常 |
+| `rcu stall` / `hung task` 告警 | 0 | 不是内核 RCU/挂起告警 |
+| `dec_polling` D 状态 | 栈是 `usleep_range_state` | **正常**（`usleep_range` 是不可中断睡眠，恒显示 D） |
+| 内存 | MemAvailable 10.9 GB，swap 未用 | 不是 OOM |
+
+**11.58.3 决定性线索：内核 BRK 异常**
+
+dmesg（当前 boot，11:20 开机）在 `1094.741s` 出现：
+
+```
+Unexpected kernel BRK exception at EL1
+Internal error: BRK handler: 00000000f2000006 [#1] PREEMPT SMP
+CPU: 4 PID: 3003 Comm: QThread Tainted: G OE 6.6.159-arm64-desktop-hwe #25.01.00.36
+pc : 0xffff800085efa054
+lr : __kretprobe_trampoline+0x0/0xc8
+ __arm64_sys_close+0x3c/0x84
+Code: d42000c0 d503233f d42000c0 d503233f (d42000c0)
+...
+note: QThread[3003] exited with irqs disabled
+note: QThread[3003] exited with preempt_count 1
+WARNING: CPU: 4 PID: 0 at kernel/context_tracking.c:128 ct_kernel_exit.constprop.0+0xa4/0xac
+```
+
+`0xffff800085efa000` 在 kallsyms 里是 `kprobe_insn_page [__builtin__kprobes]`，
+`+0x54` 正是 kretprobe trampoline 里的 `BRK` 指令（`d42000c0`）。
+**该任务带着 `irqs disabled` 和 `preempt_count 1` 退出**，这是内核锁状态被破坏的直接来源。
+
+**11.58.4 归因：vfs_monitor（deepin-anything）的 `__fput` kretprobe**
+
+- 模块：`vfs_monitor` 36 864 B，srcversion `145D0FE034E991ED0A55309`，作者 `wangrong@uniontech.com`，
+  路径 `/lib/modules/6.6.159-arm64-desktop-hwe/updates/vfs_monitor.ko`，源码 `/usr/src/deepin-anything-0.0`。
+- `/sys/kernel/debug/kprobes/list` 里 11 条 kretprobe：`vfs_unlink` / `vfs_rename` / `vfs_symlink` /
+  `vfs_mkdir` / `path_umount` / **`__fput`** / `security_inode_create` / `path_mount` / `vfs_link` /
+  `vfs_create` / `vfs_rmdir`。崩溃调用链 `__arm64_sys_close → __fput` 的 kretprobe 与之精确吻合。
+- `vfs_kretprobes.c:550` 的 `__fput_krp`：`.entry_handler = on___fput_ent, .handler = NULL, .maxactive = 64`。
+  入口处理里做了 `file_inode()`、`S_ISDIR`、`FMODE_WRITE` 等判断和 `common_vfs_ent()` 事件构造。
+- 按 boot 统计 `Unexpected kernel BRK`：`-6:1, -5:3, -4:1, -3:0, -2:2, -1:2, 0:1`。
+  **不是本次偶发**，是这台机器上反复出现的（进程名多为 `QThread`，即 Qt 的 worker 线程频繁 close）。
+
+**11.58.5 已尝试与未奏效**
+
+- `rmmod vfs_monitor`（rc=0，卸载成功）后 Xorg **仍停在 D**：锁状态已破坏，事后卸载不能恢复。
+- `kill -9 960` 成功，但 `/sys/kernel/debug/dri/0/clients` 里 `tgid 960` 的 master 条目仍在
+  ⇒ 新 Xorg 启动时 `modeset(0): drmSetMaster failed: Device or resource busy`，
+  `AddScreen/ScreenInit failed`，lightdm 反复 `Failed with result 'exit-code'`，起不来。
+- 结论：**这种状态下只能重启**，没有用户态恢复手段。
+
+**11.58.6 处置建议**
+
+1. 立即恢复：重启机器（`sudo reboot`）。桌面会正常起来。
+2. 防复发（二选一或都做，属系统服务变更，需用户手动执行）：
+   - 临时：`sudo rmmod vfs_monitor`（仅当前 boot，且必须在卡死之前做）。
+   - 持久：`sudo systemctl disable --now deepin-anything-daemon`，
+     并 `echo "blacklist vfs_monitor" | sudo tee /etc/modprobe.d/blacklist-vfs-monitor.conf`。
+     代价：文件索引/搜索（deepin-anything 提供的「全文搜索」）不可用。
+3. 若仍要保留 deepin-anything，可向 uniontech 报 `__fput` kretprobe 在 6.6 ARM64 上触发
+   `BRK handler: 00000000f2000006` 的缺陷。
+
+**11.58.7 与前几次"卡死"的关系**
+
+§11.45–§11.48 修的是**真实的驱动缺陷**（BO 分配失败 NULL deref、DMA32 池耗尽、GFP_DMA 自旋、
+GTT 分流），那几轮的 `failed to create bo` / `page allocation failure` / 交互卡顿都有明确驱动侧证据。
+本轮**不同**：GPU 空闲、显存正常、pure_live 在等 fence，卡死发生在 Xorg 的 munmap 上。
+以后遇到"PureLive 卡死"必须先区分这两类，不要默认归到驱动。
+
