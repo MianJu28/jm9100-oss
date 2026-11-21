@@ -4430,3 +4430,73 @@ GTT 分流），那几轮的 `failed to create bo` / `page allocation failure` /
 本轮**不同**：GPU 空闲、显存正常、pure_live 在等 fence，卡死发生在 Xorg 的 munmap 上。
 以后遇到"PureLive 卡死"必须先区分这两类，不要默认归到驱动。
 
+### 11.59 更正 §11.58：PureLive 交互卡死是 gtt_spill 分流引入的回归（2026-11-21 14:5x）
+
+**11.59.1 结论先行**
+
+§11.58 把 11:28 那次卡死归因于 `vfs_monitor` 的 `__fput` kretprobe 触发内核 BRK，**这个归因是错的**。真正的原因是 §11.55 引入的 proactive 分流（`gtt_spill_mb`）在 2ca97e4 里被改成"清 bit0、置 bit2"，使分流出来的 BO 可以落在 BAR2 的 CPU 可见窗口之外。用户态 mmap 这种 BO 后，每次缺页都要在 **mmap_lock 读锁**下调 `mwv207_bo_fault_reserve_notify() -> ttm_bo_validate()` 迁移 BO；一旦等 GPU fence 不返回，读锁永不释放，其它进程的 `munmap`（要写锁）就永久阻塞 —— Xorg 卡在 `__vm_munmap` 的 D 状态、桌面假死。`vfs_monitor`/BRK 是同期存在的**无关现象**（见 11.59.4）。
+
+**11.59.2 决定性实验（spill 值单变量对照）**
+
+同一台机、同一版本 PureLive、脚本 `/tmp/iact.sh`（起应用 20 s 后，用 xdotool 对设置页按钮连点 20 次，统计往返耗时 + GTT/VRAM + dmesg 里 `page allocation failure` 次数）：
+
+| spill | xorg | GTT | VRAM | alloc_fail | 20 次点击往返 |
+|---|---|---|---|---|---|
+| 1200 | S | 622 MB | 671 MB | 0 | 2107 ms（105 ms/次） |
+| 800 | S | 802 MB | 698 MB | 0 | 2117 ms（105 ms/次） |
+| 0 | S | 562 MB | 671 MB | 0 | 2098 ms（104 ms/次） |
+| 无 PureLive（基线） | — | — | — | — | 75 ms（3 ms/次） |
+
+105 ms/次是 xdotool 单次往返的固有成本（含 `getactivewindow`），三档无差异；说明**只点设置页按钮不足以暴露问题**。
+
+**11.59.3 真正复现到卡死的条件与证据**
+
+在"干净环境"（蓝牙监控脚本已停用、autostart 已禁用）下，`spill=800` 起 PureLive，**39 秒后 Xorg 转 D**：
+
+```
+t=3s  pl=S xorg=S gtt=315MB vram=781MB brk=0
+t=6s  pl=S xorg=S gtt=727MB vram=647MB brk=0
+t=36s pl=S xorg=S gtt=727MB vram=639MB brk=0
+t=39s pl=S xorg=D gtt=802MB vram=708MB brk=0   <-- 卡死，GTT 恰跨 800MB 阈值
+```
+
+卡死后 `/proc/<xorg>/stack` 恒为 `rwsem_down_write_slowpath -> down_write_killable -> __vm_munmap -> __arm64_sys_munmap`；`dmesg` **完全干净**（无 BRK、无 Oops、无 WARNING、无 hung task）；GPU `0x96c100(adstat)=0`（空闲）。同一台机把 `gtt_spill_mb` 设为 0 后，同场景跑到 120 s 全程 `pl=S xorg=S`、GTT 稳定 757 MB。⇒ 卡死由分流引入，与 vfs_monitor/BRK 无关。
+
+反向验证：把 `gem.c` 回退到 7b1f875（`gtt_spill_mb=1200` + `flags |= (1<<0)`），重编 stage 重启后 `srcversion=FC88973BEE33877D69CB26B`，跑 12 轮"反复开关设置页 + 进出房间"压力：Xorg 全程 S、GTT 稳定 607 MB、alloc_fail=0。
+
+**11.59.4 为什么 §11.58 的归因站不住**
+
+- 干净环境复现时 **BRK=0**、dmesg 无任何异常，卡死照样发生。
+- 逐 boot 统计 BRK 的进程名：boot -6 是 `cp`/`cp`/`live`、-5 是 `cp`、-3 是 `QThread`+`cp`，其中多个 boot 里 PureLive **根本没运行过**。⇒ `__fput` kretprobe 的 BRK 是任何高频 close 都可能踩到的独立问题，PureLive 只是放大器，不是卡死的必要条件。
+- 最小复现 `fputtest.c`（4 线程 80 万次 open/write/close）跑完 BRK=0 ⇒ 单纯高频 close 也复现不了 BRK。
+- BRK 与"卡死"在时间上相邻只是巧合：boot -1 里 BRK 发生在 11:38:22，而用户报的卡死是 11:28 左右。
+
+**11.59.5 修复**
+
+`src/kernel-6.6/mwv207_gem.c` 回退到用户确认过"交互正常"的形态（提交 `690f58c`）：
+
+```c
+static unsigned int gtt_spill_mb = 1200;      /* 不用 800：交互时更早动用 VRAM 同样触发 */
+...
+    preferred_domain |= 0x2;
+    flags |= (1 << 0);                        /* CPU_ACCESS -> lpfn=visible_vram_size，
+                                                 保证 BO 落在 BAR2 可见窗口内 */
+    proactive_vram = true;
+```
+
+并在注释里写清"这两处不要改"的原因（800 默认值 + bit2 都会把 BO 推出可见窗口）。
+
+**11.59.6 回归（回退后全绿）**
+
+- `tests/jpeg-width/check.sh`：`[PASS] 全部宽度符合预期`（DRI 320/448/720/1366 = 74.27/66.30/73.60/73.63 dB）。
+- `tests/j2d-copy/check.sh`：`[PASS] 2D fill/copy 全部尺寸通过`。
+- VP9/H.264/H.265 软硬 md5 全一致（`a79a5bca…` / `a02c627f…` / `a337d5aa…`）。
+- glmark2 离屏 build **5236 FPS**；`vainfo` 9 个 profile；`mem_info_vram_total/gtt_total` 均 2 GiB。
+- 交互压力 12 轮：Xorg 全程 S、GTT 607 MB、alloc_fail=0。
+
+**11.59.7 教训**
+
+1. **只测静态播放不能判定交互修复有效**。§11.55 的标定全部是"分配压测 + glmark2 + 静态 soak"，没有一项覆盖"打开设置页/进出房间"这类真实交互，所以 bit2 的副作用完全没被看到。
+2. **改 placement 语义必须同时评估缺页路径**。`flags` 的 bit0/bit2 不只影响"TTM 优先放哪"，还决定 BO 的 CPU 映射落在 BAR2 可见窗口内还是外；落在窗口外就把迁移成本搬到了 `mmap_lock` 读锁里。
+3. **卡死类问题先做单变量对照**（本次 spill=1200/800/0 三档），比读代码猜快得多。
+4. **不要把时间上相邻的两个异常当成因果**。§11.58 就是把 BRK 和卡死绑在一起了。
