@@ -32,18 +32,24 @@
  * VRAM 放进 placement(TTM 优先落 VRAM), 不再先撞 TT。
  * 0 = 关闭 proactive, 退回旧的 "失败后 spill" 行为。
  *
- * 默认值 800 的依据(2026-11-21 实测, 见 HANDOVER-ZEROCOPY-PRESENT §11.55):
- * - 分流拐点精确跟随阈值(400/800/1200 分别在 432/800/1200MB 触发), 机制正确;
- * - 开启分流后 200x8MB BO 分配从 0.074 ms/个 降到 0.010 ms/个(快 7 倍,
- *   因为不再触发 TTM reclaim); 阈值 1600 太晚, 已回落到 0.044 ms/个;
- * - 阈值 400/800/1200 对 glmark2(5190-5226 FPS)、H.264/JPEG 硬解均无可测差异,
- *   即分流本身没有性能代价;
- * - 但 GTT 硬顶 ~1.8GB, 阈值 1200 时只留 620MB 余量, 800 时留 836MB,
- *   且 VRAM 侧实际只吸收了 ~216MB(BAR2 可见窗口仅 256MB, 是硬上限),
- *   所以阈值越低越安全、代价是 3D 可用 VRAM 变小(400 时 VRAM 已占 515MB)。
- * 800 是"安全余量翻倍、VRAM 仍充裕"的平衡点。
- * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=1200 可退回更保守的旧行为。 */
-static unsigned int gtt_spill_mb = 800;
+ * 阈值标定(2026-11-21, §11.55): 400/800/1200 的拐点精确跟随阈值, 分流后
+ * 200x8MB BO 分配从 0.074ms 降到 0.010ms/个, glmark2/H.264/JPEG 无可测差异。
+ *
+ * !! 不要改动下面两处, 否则会引入"交互卡死"回归(§11.59 实测) !!
+ * 1) 默认值保持 1200。曾改成 800, 交互(GTT 冲到 1.7GB)时更早动用 VRAM,
+ *    反而把 BO 挤进 BAR2 可见窗口之外的路径。
+ * 2) 分流 BO 必须 flags |= (1<<0)(CPU_ACCESS), 把 VRAM placement 的 lpfn
+ *    限到 visible_vram_size, 让 BO 落在 BAR2 的 CPU 可见窗口内。
+ *    曾改成 "清 bit0 置 bit2"(lpfn=4GB 全 VRAM), 于是 BO 可落在窗口之外,
+ *    用户态 mmap 后每次缺页都要在 mmap_lock 读锁下调
+ *    mwv207_bo_fault_reserve_notify() -> ttm_bo_validate() 迁移 BO; 一旦等
+ *    GPU fence 不返回, 读锁永不释放, 其它进程 munmap(要写锁)永久阻塞 ->
+ *    Xorg 卡在 __vm_munmap 的 D 状态、桌面假死。
+ *    实测(spill=800+bit2): GTT 涨到 802MB(恰跨阈值)后 39s 内必卡死,
+ *    与 vfs_monitor/内核 BRK 无关(BRK=0、dmesg 全干净);
+ *    回退到 1200+bit0 后同场景 12 轮反复开关设置页/进出房间全程正常。
+ * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=600 */
+static unsigned int gtt_spill_mb = 1200;
 module_param(gtt_spill_mb, uint, 0644);
 MODULE_PARM_DESC(gtt_spill_mb,
 		"TT(GTT) usage in MiB above which new GTT BOs prefer VRAM (0=disable)");
@@ -131,18 +137,12 @@ static int mwv207_gem_create(struct mwv207_device *jdev,
 		if (tt_used > (u64)gtt_spill_mb * 1024 * 1024 &&
 		    (preferred_domain & 0x4)) {
 			/* 把 VRAM 加入 placement: placement_from_domain() 按
-			 * VRAM->TT->SYSTEM 顺序填充, TTM 优先落 VRAM。*/
+			 * VRAM->TT->SYSTEM 顺序填充, TTM 优先落 VRAM。
+			 * 置 bit0(CPU_ACCESS) 把 VRAM lpfn 限到 visible_vram_size,
+			 * 保证落在 BAR2 的 CPU 可见窗口, io_mem_reserve 才允许
+			 * mmap; 超出可见窗口的 BO 由 fault 时的滑动窗口处理。*/
 			preferred_domain |= 0x2;
-			/* 用户态对 GTT BO 传的 flags 自带 bit0(CPU_ACCESS),
-			 * 它会把 VRAM placement 的 lpfn 限到
-			 * visible_vram_size(BAR2 可见窗口, 本机 255MB); 桌面
-			 * 常驻 BO 已占满该窗口 -> VRAM 分配失败后 TTM 静默
-			 * 回落到 TT, 分流等于没做。改成提交路径
-			 * (mwv207_submit.c:567-569) 的做法: 清 bit0、置 bit2
-			 * (lpfn=4GB 全 VRAM); 需要 CPU 映射时由
-			 * mwv207_bo_fault_reserve_notify() 的滑动窗口处理。*/
-			flags &= ~(1 << 0);
-			flags |= (1 << 2);
+			flags |= (1 << 0);
 			proactive_vram = true;
 		}
 	}
