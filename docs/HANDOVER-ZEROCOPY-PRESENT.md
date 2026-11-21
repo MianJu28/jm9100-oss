@@ -4430,6 +4430,7 @@ GTT 分流），那几轮的 `failed to create bo` / `page allocation failure` /
 本轮**不同**：GPU 空闲、显存正常、pure_live 在等 fence，卡死发生在 Xorg 的 munmap 上。
 以后遇到"PureLive 卡死"必须先区分这两类，不要默认归到驱动。
 
+
 ### 11.59 更正 §11.58：PureLive 交互卡死是 gtt_spill 分流引入的回归（2026-11-21 14:5x）
 
 **11.59.1 结论先行**
@@ -4500,3 +4501,83 @@ static unsigned int gtt_spill_mb = 1200;      /* 不用 800：交互时更早动
 2. **改 placement 语义必须同时评估缺页路径**。`flags` 的 bit0/bit2 不只影响"TTM 优先放哪"，还决定 BO 的 CPU 映射落在 BAR2 可见窗口内还是外；落在窗口外就把迁移成本搬到了 `mmap_lock` 读锁里。
 3. **卡死类问题先做单变量对照**（本次 spill=1200/800/0 三档），比读代码猜快得多。
 4. **不要把时间上相邻的两个异常当成因果**。§11.58 就是把 BRK 和卡死绑在一起了。
+
+
+### 11.60 PureLive 交互卡死的真正根因：gem_fault 把负 errno 当 vm_fault_t 返回（2026-11-21 16:1x）
+
+**11.60.1 结论**
+
+困扰两天的"PureLive 一交互就卡死、Xorg 卡在 `__vm_munmap` D 状态、`sysrq-w` 看不到持锁者"，
+根因是 `mwv207_gem_fault()` 的一个类型错误：它把 `mwv207_bo_fault_reserve_notify()` 返回的
+**int errno（负值）** 直接赋给 `vm_fault_t`（`unsigned int`）并 `return`。
+
+```c
+/* 修复前 */
+ret = mwv207_bo_fault_reserve_notify(bo);   /* int，失败时 -ENOMEM = -12 */
+if (ret)
+    goto unlock_resv;
+...
+return ret;                                  /* 0xFFFFFFF4 */
+```
+
+`-12` 转成 `vm_fault_t` 得 `0xFFFFFFF4`，**含 `VM_FAULT_COMPLETED`(0x4000) 位**。
+mm 核心看到该位会认为"fault handler 已自行释放 mmap_lock"，于是**跳过解锁** ——
+mmap_lock 读锁泄漏，此后任何 `munmap` 写锁永久阻塞。这精确解释了：
+Xorg 卡在 `__vm_munmap`、**没有任何线程持有 mmap_lock**（锁是"泄漏"的而非被持有）、
+`sysrq-w` 找不到持锁者、以及卡死总发生在 `page allocation failure` 之后 0.2 秒
+（第 2 次分配失败的触发进程正是 Xorg 自己）。
+
+**11.60.2 代码级证明**
+
+| errno | 转成 vm_fault_t | 含 VM_FAULT_COMPLETED(0x4000) |
+|---|---|---|
+| -12 (ENOMEM) | 0xFFFFFFF4 | **是** |
+| -5 (EIO) | 0xFFFFFFFB | **是** |
+| -11 (EAGAIN) | 0xFFFFFFF5 | **是** |
+| -1 (EPERM) | 0xFFFFFFFF | **是** |
+
+任何负 errno 都会置上该位 —— 所以这不是"偶发"，而是"只要 fault 路径返回错误就必炸"。
+
+**11.60.3 修复**
+
+`src/kernel-6.6/mwv207_gem.c` 的 `mwv207_gem_fault()`：errno 用独立 `int err` 接，
+失败时返回 `VM_FAULT_SIGBUS`（标准的"访问失败"语义），不再污染 `vm_fault_t`。
+
+**11.60.4 验证（决定性）**
+
+用 `/tmp/dma_exhaust`（直接 ioctl `GEM_CREATE` 压 GTT）把 GTT 顶到 **1730MB**、
+制造出 **2 次 `page allocation failure`**（正是以前触发卡死的条件），再起 PureLive
+并持续点击交互 90 秒：
+
+```
+16:09:39 t=16s xorg=S alloc_fail=2 gtt=1730MB
+...（全程 45 个采样点）
+16:10:58 t=90s xorg=S alloc_fail=2 gtt=1730MB
+=== done xorg=S ===
+```
+
+**Xorg 全程 S，未卡死**。修复前在 GTT 802MB / 39 秒时就必卡。
+
+**11.60.5 回归**
+
+- `tests/jpeg-width/check.sh` → `[PASS] 全部宽度符合预期`（DRI 256/320/448/720/1366 = 71.26/74.27/66.30/73.60/73.63 dB）
+- VP9 / H.264 / H.265 软硬 md5 全 MATCH（a79a5bca…/a02c627f…/a337d5aa…）
+- glmark2 离屏 build **5254 FPS**
+
+**11.60.6 与前几节的关系（更正）**
+
+- §11.58 把 PureLive 卡死归因于 `vfs_monitor` 的 `__fput` kretprobe —— **不成立**。
+  那个 BRK 异常确实存在（每次 boot 都有），但它与 mmap_lock 泄漏无关：
+  修复本 bug 后 BRK 依旧会出现，而卡死不再发生。
+- §11.59 的 gtt_spill 回退/调整是在错误方向上试错（分流阈值只影响 GTT 何时撞顶，
+  不影响 fault 路径的类型错误）。`gtt_spill_mb=1200` + `flags bit0` 的形态保留。
+- §11.55/§11.56/§11.57 的结论不受影响。
+
+**11.60.7 教训**
+
+1. **内核 API 的返回类型不能混用**：`vm_fault_t` 是位掩码不是 errno，把 errno 塞进去会
+   触发完全无关的语义（这里是"锁已释放"）。
+2. **"锁无主"是重要线索**：`sysrq-w` 显示没有任何线程持有 mmap_lock，但所有 munmap
+   都在等写锁 —— 这只能是"读锁泄漏"，而非"某线程持锁不放"。早该顺着这条线查。
+3. **故障注入比复现更快**：用 `GEM_CREATE` 直接压满 GTT 制造 `page allocation failure`，
+   几秒内就能把 fault 错误路径变成必经路径，比反复点击桌面可靠得多。

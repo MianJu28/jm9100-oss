@@ -1942,6 +1942,16 @@ RESULT: PASS
 > 能力与取证资产保留。原先"因 2D 不通而搁置"的事项经逐项复核后没有一项变得值得做。**
 > 详见 HANDOVER-ZEROCOPY-PRESENT §11.54。
 
+> **2026-11-21 16:1x 更新 —— PureLive 交互卡死已修复（§11.60）**
+>
+> 根因不是 vfs_monitor BRK，也不是 gtt_spill 分流阈值，而是驱动 bug：
+> `mwv207_gem_fault()` 把 `mwv207_bo_fault_reserve_notify()` 返回的负 errno
+> 直接当 `vm_fault_t`（unsigned int）返回，负值含 `VM_FAULT_COMPLETED`(0x4000) 位，
+> mm 核心据此认为 fault handler 已释放 mmap_lock 而跳过解锁 → 读锁泄漏 →
+> 任何 munmap 写锁永久阻塞 → Xorg 卡在 `__vm_munmap` 的 D 状态。
+> 修复后以 GTT 1730MB + 2 次 page allocation failure 压力交互 90s 不再卡死。
+> 本节以下内容（vfs_monitor 归因）为历史记录。
+
 ## 2D 引擎：✅ 已打通（fill/copy 均正确写显存），但实测后判定不接入（2026-11-21 定稿）
 
 > **结论先行（2026-11-21 00:2x）**：2D 引擎从"能执行命令但不写像素"一路打通到
