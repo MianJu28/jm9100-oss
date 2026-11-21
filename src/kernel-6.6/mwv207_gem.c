@@ -41,14 +41,26 @@ static vm_fault_t mwv207_gem_fault(struct vm_fault *vmf)
 {
 	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
 	vm_fault_t ret;
+	int err;
 
 	ret = ttm_bo_vm_reserve(bo, vmf);
 	if (ret)
 		goto unlock_resv;
 
-	ret = mwv207_bo_fault_reserve_notify(bo);
-	if (ret)
+	/* FIX(jm9100-oss): 交互卡死修复 —— mwv207_bo_fault_reserve_notify()
+	 * 返回的是 int errno（可能是负值，如 -ENOMEM）。原代码把它的返回值
+	 * 直接赋给 vm_fault_t（unsigned int）并 return，负值会变成
+	 * 0xFFFFFFF4 之类，其中含 VM_FAULT_COMPLETED(0x4000) 位。
+	 * mm 核心看到 VM_FAULT_COMPLETED 会认为 fault handler 已经自己释放了
+	 * mmap_lock，于是跳过解锁 —— mmap_lock 读锁泄漏，此后任何 munmap
+	 * 写锁永久阻塞，Xorg 卡死在 __vm_munmap 的 D 状态（sysrq-w 看不到
+	 * 持锁者，因为锁是"泄漏"的而不是被某个线程持有）。
+	 * 这里把 errno 正确转换成 vm_fault_t。 */
+	err = mwv207_bo_fault_reserve_notify(bo);
+	if (err) {
+		ret = VM_FAULT_SIGBUS;
 		goto unlock_resv;
+	}
 
 	ret = ttm_bo_vm_fault_reserved(vmf, vmf->vma->vm_page_prot, TTM_BO_VM_NUM_PREFAULT);
 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
