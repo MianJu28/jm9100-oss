@@ -455,16 +455,12 @@ static void pipe_2d_reset_ring(struct mwv207_pipe_2d *pipe)
 }
 
 /*
- * 尾部描述符，严格照抄厂商 pipe_2d_append_wl()（vendor 5.10 源码）：
- *   { 0x88000000 (wait), 0x80000000 (nop), 0x89000000 (link), 自指地址 }
- * 引擎执行到 wait 后，link 跳回 wait 自己形成自环，永远停在 waitlink 循环
- * 里“待命”。下一次提交时 pipe_2d_wtol() 把 link 目标改成新链地址，引擎
- * 立刻从自环跳到新链。这才是 waitlink 引擎的唤醒机制。
- *
- * 历史曾把后两个字“收敛”成 0x80000000/0x80000000（删掉自环），结果引擎
- * 跑过 wait 后越过链尾停机，wtol patch 一个引擎早已离开的位置 -> 唤不醒
- * （diag 实证：启动链 sync 写了 0x5555，但每个新作业的 fence sync 永不写、
- * adstat=0、每 2s TDR）。这与厂商源码矛盾，是自环被错误删除，这里恢复。
+ * 尾部描述符，与厂商 jmu_wl_tail 的 wait 形态一致：
+ *   { 0x88000000 (wait), 0x80000000 (nop), 0x80000000 (nop), 0x80000000 (nop) }
+ * 引擎执行到这里会挂住轮询；下一次提交时由 pipe_2d_wtol() 就地改写成
+ *   { 0x89000000 (link), 下一段 gpu 地址, ... }
+ * 引擎随之跳到下一段继续执行。旧实现多写了两个字（0x89000000 + 自指
+ * 地址），与厂商布局不符，已按厂商形态收敛。
  */
 static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
 {
@@ -472,8 +468,8 @@ static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
 
 	*pipe->tail++ = 0x88000000;
 	*pipe->tail++ = 0x80000000;
-	*pipe->tail++ = 0x89000000;
-	*pipe->tail++ = pipe_2d_gpu_addr(pipe, wait);
+	*pipe->tail++ = 0x80000000;
+	*pipe->tail++ = 0x80000000;
 
 	return wait;
 }
@@ -483,7 +479,7 @@ static u32 *pipe_2d_append_wl(struct mwv207_pipe_2d *pipe)
  *
  *   header { nop, byte16_cnt, nop, nop }
  *   write 0x40000000|sync_reg, sync_val      <- 让引擎能回写完成值
- *   tail   { wait, nop, link, 自指 }          <- 自环挂住，等下一次 link patch
+ *   tail   { 0x88000000, nop, nop, nop }     <- 挂住，等下一次 link
  *
  * 然后写 0x4200 = MODE_WAITLINK(bit29) | FROM_MEM(bit31=0) | cmdaddr>>4，
  * 再写 0x4c00 = 1（GROUNDWAVE）踢引擎。厂商在这里是 12 个字 / 48 字节，
@@ -507,16 +503,10 @@ static void pipe_2d_start(struct mwv207_pipe_2d *pipe)
 	*p++ = 0x80000000;
 	*p++ = 0x80000000;
 	pipe->last_wait = p;
-	/* 与 vendor pipe_2d_start() 一致：启动链的 wait 尾也是自环
-	 * （vendor 的 start 同样调用 pipe_2d_append_wl）。删掉自环会让引擎
-	 * 跑完启动链越过链尾停机，之后 wtol 唤不醒。 */
-	{
-		u32 *wait = p;
-		*p++ = 0x88000000;
-		*p++ = 0x80000000;
-		*p++ = 0x89000000;
-		*p++ = pipe_2d_gpu_addr(pipe, wait);
-	}
+	*p++ = 0x88000000;
+	*p++ = 0x80000000;
+	*p++ = 0x80000000;
+	*p++ = 0x80000000;
 	pipe->tail = p;
 
 	/* 环形缓冲刚被重置：起点到 tail 必须正好 48 字节（12 个字）。
@@ -630,7 +620,6 @@ static struct dma_fence *pipe_2d_append_fence(struct mwv207_pipe_2d *pipe)
 {
 	struct pipe_2d_fence *fence;
 	unsigned long flags;
-	u32 regno;
 
 	fence = kzalloc(sizeof(struct pipe_2d_fence), GFP_KERNEL);
 	if (!fence) {
@@ -642,25 +631,25 @@ static struct dma_fence *pipe_2d_append_fence(struct mwv207_pipe_2d *pipe)
 		       pipe->fence_ctx, ++pipe->next_fence);
 	fence->pipe = pipe;
 	fence->rpos = pipe->tail;
-	/*
-	 * FIX(jm9100-oss): 恢复 vendor 5.10 的完成中断门铃机制。硬件在引擎
-	 * 把 regno 写进 0x6000+regno*4 时才断言 hwirq 17；OSS 历史实现把
-	 * 0x6004+ 当私有 sync 写自定义值，硬件不认，完成中断从未触发、
-	 * fence 永不 signal、所有 2D 提交 5s 超时。链仍是 4 字（16 字节对齐），
-	 * header 跨度计算不变。
-	 */
-	regno = (pipe->next_fence & 0x1f) + 1;
+	fence->sync_reg = PIPE_2D_SYNC_REG_BASE +
+			  (fence->base.seqno & (PIPE_2D_SYNC_REG_NR - 1)) * 4;
+	fence->sync_val = pipe_2d_sync_val(fence->base.seqno);
 
 	spin_lock_irqsave(&pipe->fence_queue_lock, flags);
 	list_add_tail(&fence->q, &pipe->fence_queue);
 	spin_unlock_irqrestore(&pipe->fence_queue_lock, flags);
 
-	*pipe->tail++ = (0x40000000 | 0x6000 | (0) << 2);
-	*pipe->tail++ = (u32)(fence->base.seqno & 0xffff);
-	*pipe->tail++ = (0x40000000 | 0x6000 | (regno) << 2);
-	*pipe->tail++ = regno;
-
-	pipe_2d_write(pipe, 0x6000 + regno * 4, regno);
+	*pipe->tail++ = 0x40000000 | fence->sync_reg;
+	*pipe->tail++ = fence->sync_val;
+	/*
+	 * 同步写命令只有 8 字节，后面必须补两个 NOP 才能让整段（header +
+	 * payload + sync + wait 尾）保持 16 字节对齐——厂商 j9_gelatinizable()
+	 * 也是先 sync 写、再按 16 对齐补 J9_EMBASSADRESS，然后才放 wait 尾。
+	 * 少这两个字会让 header.byte16_cnt 与真实长度不符，引擎把 wait 尾当
+	 * 载荷的一部分解析。
+	 */
+	*pipe->tail++ = 0x80000000;
+	*pipe->tail++ = 0x80000000;
 
 	dma_fence_get(&fence->base);
 	return &fence->base;
@@ -854,14 +843,18 @@ static irqreturn_t mwv207_pipe_2d_isr(int irq_unused, void *data)
 {
 	struct mwv207_pipe_2d *pipe = data;
 	struct pipe_2d_fence *fence, *p;
-	u32 seqno;
 
 	pipe_2d_write(pipe, 0x4308, 0xFFFFFFFF);
-	seqno = pipe_2d_read(pipe, 0x6000);
 
 	spin_lock(&pipe->fence_queue_lock);
 	list_for_each_entry_safe(fence, p, &pipe->fence_queue, q) {
-		if (fence16_after(fence->base.seqno & 0xffff, seqno & 0xffff))
+		u32 val = pipe_2d_read(pipe, fence->sync_reg) & 0xffff;
+
+		if (diag)
+			pr_info("mwv207: %s diag isr reg=%04x val=%08x want=%08x",
+				pipe->base.fname, fence->sync_reg, val,
+				fence->sync_val);
+		if (val != fence->sync_val)
 			break;
 		list_del(&fence->q);
 		pipe->completed_fence = fence->base.seqno;

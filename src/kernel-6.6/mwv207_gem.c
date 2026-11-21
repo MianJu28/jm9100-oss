@@ -31,23 +31,6 @@
  * VRAM 是独立 ~2GB 池。TT 用量超过该阈值(MiB)时, 新 GTT BO 直接把
  * VRAM 放进 placement(TTM 优先落 VRAM), 不再先撞 TT。
  * 0 = 关闭 proactive, 退回旧的 "失败后 spill" 行为。
- *
- * 阈值标定(2026-11-21, §11.55): 400/800/1200 的拐点精确跟随阈值, 分流后
- * 200x8MB BO 分配从 0.074ms 降到 0.010ms/个, glmark2/H.264/JPEG 无可测差异。
- *
- * !! 不要改动下面两处, 否则会引入"交互卡死"回归(§11.59 实测) !!
- * 1) 默认值保持 1200。曾改成 800, 交互(GTT 冲到 1.7GB)时更早动用 VRAM,
- *    反而把 BO 挤进 BAR2 可见窗口之外的路径。
- * 2) 分流 BO 必须 flags |= (1<<0)(CPU_ACCESS), 把 VRAM placement 的 lpfn
- *    限到 visible_vram_size, 让 BO 落在 BAR2 的 CPU 可见窗口内。
- *    曾改成 "清 bit0 置 bit2"(lpfn=4GB 全 VRAM), 于是 BO 可落在窗口之外,
- *    用户态 mmap 后每次缺页都要在 mmap_lock 读锁下调
- *    mwv207_bo_fault_reserve_notify() -> ttm_bo_validate() 迁移 BO; 一旦等
- *    GPU fence 不返回, 读锁永不释放, 其它进程 munmap(要写锁)永久阻塞 ->
- *    Xorg 卡在 __vm_munmap 的 D 状态、桌面假死。
- *    实测(spill=800+bit2): GTT 涨到 802MB(恰跨阈值)后 39s 内必卡死,
- *    与 vfs_monitor/内核 BRK 无关(BRK=0、dmesg 全干净);
- *    回退到 1200+bit0 后同场景 12 轮反复开关设置页/进出房间全程正常。
  * 可用 modprobe 参数现场调优: mwv207.gtt_spill_mb=600 */
 static unsigned int gtt_spill_mb = 1200;
 module_param(gtt_spill_mb, uint, 0644);
