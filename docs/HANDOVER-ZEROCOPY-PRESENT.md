@@ -4581,3 +4581,82 @@ Xorg 卡在 `__vm_munmap`、**没有任何线程持有 mmap_lock**（锁是"泄�
    都在等写锁 —— 这只能是"读锁泄漏"，而非"某线程持锁不放"。早该顺着这条线查。
 3. **故障注入比复现更快**：用 `GEM_CREATE` 直接压满 GTT 制造 `page allocation failure`，
    几秒内就能把 fault 错误路径变成必经路径，比反复点击桌面可靠得多。
+
+### 11.61 PureLive 播放卡顿：GTT 容量硬顶，多种分配策略均无效（2026-11-23）
+
+#### 11.61.1 结论先行
+
+PureLive 进入直播间后画面冻结、`io.flutter.rast` 单核 100% CPU，**根因是 GPU 可访问的系统内存容量不足，不是驱动缺陷**。本机 `dma_mask=32`、无 IOMMU、DMA32 zone 为空，所有 GPU 能访问的系统页只能来自低 4GB 的 `ZONE_DMA`，物理上限约 **1.77GB**；而应用需要 **~1.74GB GTT + ~1.16GB VRAM**。GTT 见底后，任何新的 `GFP_DMA` 分配都要进 direct reclaim，在 `shrink_many` 里自旋几十秒。
+
+试过 7 种分配策略（§11.61.3），全部无效。**当前唯一稳定版本是 `258733717D337A0A5728C14`（HEAD `037485a`，只含 gem_fault errno 修复，不含任何分流/fast-fail/水位回收）**。
+
+#### 11.61.2 现象与证据链
+
+播放 100 秒采样（payload-55，水位回收版）：
+
+| 时间 | GTT | VRAM | 渲染线程 CPU | `failed to create bo` |
+|---|---|---|---|---|
+| 点卡片前 | 856MB | 942MB | 正常（`ep_poll`） | 0 |
+| t=30s | 1741MB | 1023MB | 100% 单核 | 0 |
+| t=60s | 1741MB | 1010MB | 100% 单核 | 0 |
+| t=100s | 1741MB | 1160MB | 100% 单核 | 0 |
+
+`io.flutter.rast` 内核栈（`/proc/<pid>/task/<tid>/stack`）：
+
+```
+shrink_many+0x1ec/0x408 → shrink_node+0x108/0x18c
+→ shrink_zones.constprop.0+0xa0/0x2b0 → do_try_to_free_pages+0xc0/0x32c
+→ try_to_free_pages+0x120/0x270 → __alloc_pages_slowpath.constprop.0+0x46c/0x93c
+→ __alloc_pages+0x2a0/0x330 → __dma_direct_alloc_pages.constprop.0+0x194/0x2bc
+```
+
+`/proc/zoneinfo`：`Node 0, zone DMA` managed 453313 页 = 1770MB、free **1164 页 = 4MB**；`zone DMA32` managed 0（zone 存在但为空）；`Normal` managed 3589147 页（>4GB，GPU 访问不到）。
+
+**注意：应用没崩、`failed to create bo` = 0、`page allocation failure` 只有 4 次** —— 是分配在 slowpath 里空转，不是失败返回。
+
+#### 11.61.3 试过的 7 种策略（全部失败）
+
+| 版本 | 做法 | 结果 |
+|---|---|---|
+| `9C8C347B` | VRAM 上限 1750MB，两池满返回 `-ENOMEM` | 应用 15s 自退（`failed to create bo, size: 0x780000, domain: 0x1`） |
+| `EA9C956A` | 去掉 `-ENOMEM`，VRAM 满退回 TT | 62s 后仍退出，同样报错 |
+| `EE435538` | `ttm_tt_populate()` 无条件 fast-fail | 连 VRAM 兜底被拦，应用段错误 |
+| `13A33C9E` | `gem_create()` 按域 fast-fail | VRAM 推到 1956MB，应用 SIGBUS |
+| `2B1DBF31` | 只挪"不需要 CPU 访问"的 BO 去 VRAM | 静态正常，播放仍自旋 |
+| `46A3F66A` / `ABDBF56F` | `ttm_tt_populate()` 加 DMA 余量闸门 | 拦死 VRAM 兜底，应用段错误 |
+| `4EFB7BBC` / `E79938E3` | `target_vram` 区分目标域 | **Xorg 崩在 `mwv207_dri.so`**（glamor 未处理 `-ENOMEM`） |
+| payload-54 | 视频缓冲改 GTT | 反而加重：VRAM 1GB 空闲但 GTT 仍见底 |
+| payload-55 | UMD `pb_cache` 高水位主动回收（1500MB） | 应用存活 100s，但自旋照旧 |
+
+**payload-55 为什么无效**：`pb_cache` 只能回收 `reference.count==0` 的空闲 BO；而 1741MB 里绝大部分是**活跃工作集**（解码帧、纹理、FBO），回收不掉。这是容量不足，不是碎片问题。
+
+#### 11.61.4 硬件约束的三条独立证据
+
+1. **`dma_mask=32` + 无 IOMMU**：`/sys/bus/pci/devices/0000:07:00.0/dma_mask_bits` = 32；`/sys/class/iommu` 为空；驱动全树无 `dma_set_mask()` 调用。
+2. **DMA32 zone 为空**：`/proc/zoneinfo` 里 `Node 0, zone DMA32` 的 `managed = 0`。所有 32 位可寻址内存都在 `ZONE_DMA`，managed 453313 页 = 1770MB。
+3. **swiotlb 反弹缓冲一用就满**：`ttm_dma32=0` 实验时 dmesg 出现 `mwv207 0000:07:00.0: swiotlb buffer is full (sz: 4194304 bytes), total 32768 (slots), used 2748 (slots)` ⇒ >4GB 的页必须经 swiotlb 反弹，slot 很快耗尽。
+
+**结论：GTT 有效上限永远是低 4GB 的 ~1.77GB，硬件层面不可绕过。**
+
+#### 11.61.5 当前稳定状态
+
+- KMD：`258733717D337A0A5728C14`（HEAD `037485a`，只含 §11.60 的 `gem_fault` errno 修复）
+- UMD：payload-53（`mwv207_dri.so` md5 `df1878c5b069e5507ed97492d05c2761`）
+- 回归全绿：JPEG 16 宽度 + DRI `[PASS]`（DRI 320/448/720/1366 = 74.27/66.30/73.60/73.63）；VP9/H.264/H.265 软硬 md5 全 MATCH（`a79a5bca2e28…` / `a02c627fe131…` / `a337d5aa8103…`）；glmark2 离屏 5292 FPS
+
+#### 11.61.6 对用户的可操作建议
+
+硬件容量是客观限制，驱动侧无法再挤出空间。可行的缓解手段（按有效性排序）：
+
+1. **降低播放分辨率/码率** —— 1080p 多路是主要压力源，720p 或单路可显著降低缓冲池需求
+2. **减少同时播放路数** —— 每路直播间约占 300–500MB GPU 缓冲
+3. **避免长时间挂着多个页面** —— 应用不会主动收缩缓冲池（它只会一直扩到失败）
+4. **不要开 `MWV207_VIDEO_BUF_GTT` 之类的实验开关** —— 已验证会让情况更糟
+
+#### 11.61.7 方法论教训
+
+1. **`ttm_bo_handle_move_mem()` 对任何 `mem_type` 都会调 `ttm_tt_populate()`** —— 在 populate 里无条件返回 `-ENOMEM` 会把 VRAM 落位的兜底路径一起拦死。这个坑踩了三次（`EE435538`、`ABDBF56F`、`46A3F66A`）。要按目标域区分必须看 `jbo->placement.placement[0].mem_type`，而 `struct ttm_buffer_object` 没有 `placement` 字段，得走 `to_jbo(bo)`。
+2. **`vm_fault_t` 是位掩码不是 errno** —— 见 §11.60。
+3. **`zone_page_state()` 读的是缓存值** —— per-CPU delta 要等 `vmstat_update`（默认 1s）才同步，做实时判断必须用 `zone_page_state_snapshot()`。
+4. **判断"卡死"要看内核栈** —— 应用进程活着但画面冻结时，`/proc/<pid>/task/<tid>/stack` 一抓就知道是在自旋还是在等锁。
+5. **改 KMD 的分配路径风险极高** —— 任何让 `gem_create` 失败或让 BO 落不可见 VRAM 的改动都会导致 Xorg 崩溃或应用 SIGBUS，因为这些路径的失败处理不完善。

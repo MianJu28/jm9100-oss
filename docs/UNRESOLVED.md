@@ -1952,6 +1952,15 @@ RESULT: PASS
 > 修复后以 GTT 1730MB + 2 次 page allocation failure 压力交互 90s 不再卡死。
 > 本节以下内容（vfs_monitor 归因）为历史记录。
 
+> **2026-11-23 补记 —— PureLive 播放卡顿已定论为硬件容量限制。**
+> 根因：本机 `dma_mask=32`、无 IOMMU、`zone DMA32` 为空，GPU 可访问的系统内存只有低 4GB 的
+> `ZONE_DMA`，物理上限约 1.77GB；而 PureLive 播放需要 ~1.74GB GTT + ~1.16GB VRAM。GTT 见底后
+> 每次新的 `GFP_DMA` 分配都要进 direct reclaim，在 `shrink_many` 里自旋，渲染线程 100% CPU、
+> 画面冻结。试过 7 种分配策略（VRAM 上限 / fast-fail / target_vram 区分 / 视频缓冲改 GTT /
+> pb_cache 高水位回收）全部无效，其中两种还会导致 Xorg 崩溃或应用 SIGBUS。
+> **当前稳定版 `037485a`（KMD `258733717D337A0A5728C14`）不含任何分流逻辑，只保留 gem_fault errno 修复。**
+> 详见 `docs/HANDOVER-ZEROCOPY-PRESENT.md` §11.61。
+
 ## 2D 引擎：✅ 已打通（fill/copy 均正确写显存），但实测后判定不接入（2026-11-21 定稿）
 
 > **结论先行（2026-11-21 00:2x）**：2D 引擎从"能执行命令但不写像素"一路打通到
