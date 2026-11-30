@@ -4730,3 +4730,53 @@ if (trans->staging_res) {
 - 内核侧 §11.60 的 `mwv207_gem_fault()` errno 修复仍必须保留（它让 GTT 见底时桌面不崩），但已不再是日常触发路径。
 - 此前 8 种内核侧 fast-fail / VRAM 分流策略（§11.60 之后）全部作废，不要重试。
 - 排查方法论：进程级 `MESA_LOADER_DRIVER_OVERRIDE` 沙箱只能证明单进程行为；正式修复必须打包后由所有客户端（尤其 Xorg glamor）共同加载验证。
+
+
+## §11.63 硬解非 128 对齐宽度的水平错位条纹：PPU 输出 Y stride 必须对齐 surface 真实 pitch（2026-11-30 定案）
+
+### 11.63.1 现象
+
+PureLive 直播播放（竖屏 1080×1920，bytedmediasdk H.264，mpv 0.41 + FFmpeg n7.1.5）画面出现密集水平错位条纹（阶梯状斜线），与用户截图一致。用 VAAPI 读回（hwdownload）与软解 md5 比对复现：
+
+- 通过：1920×1080、768×1920、1920×1920、1920×1073
+- 失败：1080×1920、1088×1920、1080×1080
+- 宽度扫描（W×720）：w mod 128 ∈ {0, 96}（1024/1120/1152/1248/1280）通过，{32, 56, 64}（1056/1088/1184/1216）失败
+
+### 11.63.2 根因：64B 对齐的 PPU 输出 stride vs 128B 对齐的 surface pitch
+
+JPEG 补零修复（§11.43）把 video surface 的 pitch 从 64B 对齐改成 128B 对齐（`mwv207_video_buffer.c` 的 `mwv207_video_buffer_create()`：`align(tmpl->width, 128u)`，width 1080 → pitch 1152）。但 PPU 输出 Y stride 仍按 `DEC_ALIGN_64B` 算（`mwv207_video_dec.c:238 mwv207_dec_pp_params_init()` 设 `ppu_ext_cfg->align = DEC_ALIGN_64B`，值 6）：
+
+- 1080 宽：PPU 算 `NEXT_MULTIPLE(1080*8, 512)/8 = 1088`（64B 对齐），surface pitch 却是 1152
+- 每行少写 64 字节 → 逐行累积错位 → 截图里的阶梯斜线
+
+判据精确吻合：`align(w,64) == align(w,128)` 时正常，否则条纹。
+
+关键代码事实：
+
+- `mwv207_dec_ppu.c:1548` 的 `PP_OUT_Y_STRIDE` 用 `ppw`（= `ppu_cfg->ystride` = 1088），而 `:1549` 的 `PP_OUT_C_STRIDE` 已经用 `buf_res_uv->level_infos[0].stride`（surface 真实 pitch）—— **Y/C 不对称，这就是 bug**。
+- `mwv207_dec_ppu.c:1518-1523` 已拿到 `buf_res_y = mwv207_resource(buf->resources[0])`，可直接取 Y plane 真实 pitch。
+- `mwv207_dec_ppu.c:1578-1580` 的 `mwv207_calc_each_pp_buffer_size()` 也用 `ppu_cfg->ystride` 算 luma_size，因此必须在源头（`ppu_ext_cfg->ystride`）修，才能让寄存器、ppw、buffer size 三处一致。
+- JPEG 路径（`mwv207_dec_jpeg.c:822/:1182`）本来就用 surface 真实 pitch，所以 128B 对齐下 JPEG 一直正常——只有 H264/HEVC/VP9 走 PPU 的路径受影响。
+
+### 11.63.3 修复
+
+`src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_video_dec.c` 的 `mwv207_dec_pp_params_init()`：在 `ppu_ext_cfg->outsurface = target` 之后，从 target surface 的 `resources[0]` 取 `mwv207_resource(...)->level_infos[0].stride` 设 `ppu_ext_cfg->ystride`（仅当非 0）。这样 PPU 输出 Y stride = surface 真实 pitch，与 C stride、JPEG 路径一致。
+
+逃逸开关：`MWV207_PPU_SURFACE_STRIDE=0` 回到旧的 64B 对齐行为（A/B 用）。
+
+### 11.63.4 实测（sim 沙箱隔离验证，不碰已装库）
+
+新 VA 驱动（`libmwv207_drv_video.so` md5 `14a35251f51a35a9c56a8cafa46bedb8`）配合同批 DRI：
+
+| 测试 | 结果 |
+|---|---|
+| H264 6 分辨率（含 1080×1920/1088×1920/1080×1080 原失败项） | 全部与软解 md5 MATCH |
+| 宽度扫描 W×720（1024/1056/1080/1088/1120/1152/1184/1216/1248/1280） | 10/10 MATCH |
+| VP9 p1080/p360、HEVC p1080 | 与已装旧驱动输出 MATCH（无回归） |
+| JPEG 16 宽度 + DRI 5 项 | `[PASS] 全部宽度符合预期`（PSNR 66–74 dB） |
+
+### 11.63.5 边界与教训
+
+- 之前 `MWV207_VIDEO_BUF_ALIGN64=1`（退回 64B surface 对齐）能让 H264 全宽度通过，但会让 JPEG 回归失败（320/448/645/1600）—— 不能靠回退 surface 对齐解决，必须修 PPU stride。
+- 这是 JPEG 补零修复引入的跨 codec 回归：改 video surface pitch 对齐时，必须同步检查所有消费者（PPU 输出 stride、JPEG PPU、解码核 stride）的对齐假设。
+- VA 驱动 sand-box 测试注意：`LIBVA_DRIVERS_PATH` 目录里必须有 `mwv207_drv_video.so` 符号链接指向 `libmwv207_drv_video.so`，否则 libva 报 `va_openDriver() returns -1`（init 函数符号本身是齐的，是文件名探测失败）。

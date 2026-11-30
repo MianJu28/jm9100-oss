@@ -30,6 +30,8 @@
 #include "mwv207_dec_vp9.h"
 #include "mwv207_dec_jpeg.h"
 #include "mwv207_video_decoder.h"
+#include "mwv207_resource.h"
+#include "mwv207_video_buffer.h"
 #include "util/u_memory.h"
 #include <stdlib.h>
 
@@ -264,6 +266,27 @@ mwv207_dec_pp_params_init(struct mwv207_video_dec *dec,
       }
    }
    ppu_ext_cfg->outsurface = target;
+
+   /* FIX(jm9100-oss): H264/HEVC/VP9 的 PPU 输出 Y stride 之前按
+    * DEC_ALIGN_64B 算(例: 1080 宽 -> 1088), 但 video surface 的 pitch
+    * 现在按 128B 对齐(1080 -> 1152, JPEG 补零修复引入), 于是每行少写
+    * 64B, 逐行累积成截图里那种密集水平错位条纹。C stride 一路已经用
+    * surface 真实 pitch, JPEG 也走真实 pitch, 这里把 Y stride 同样对齐
+    * 到 surface 真实 pitch, 让寄存器/ppu_cfg->ystride/buffer size 一致。
+    * 设 MWV207_PPU_SURFACE_STRIDE=0 可回到旧行为做 A/B。 */
+   {
+      const char *ppss = getenv("MWV207_PPU_SURFACE_STRIDE");
+      if (target && (!ppss || ppss[0] != '0')) {
+         struct mwv207_video_buffer *vbuf =
+            (struct mwv207_video_buffer *)target;
+         if (vbuf->resources[0]) {
+            struct mwv207_resource *res_y =
+               mwv207_resource(vbuf->resources[0]);
+            if (res_y->level_infos[0].stride)
+               ppu_ext_cfg->ystride = res_y->level_infos[0].stride;
+         }
+      }
+   }
    
 
    return (pp_extern_buffer_nums > 0) ? 1 : 0;
