@@ -4660,3 +4660,73 @@ shrink_many+0x1ec/0x408 → shrink_node+0x108/0x18c
 3. **`zone_page_state()` 读的是缓存值** —— per-CPU delta 要等 `vmstat_update`（默认 1s）才同步，做实时判断必须用 `zone_page_state_snapshot()`。
 4. **判断"卡死"要看内核栈** —— 应用进程活着但画面冻结时，`/proc/<pid>/task/<tid>/stack` 一抓就知道是在自旋还是在等锁。
 5. **改 KMD 的分配路径风险极高** —— 任何让 `gem_create` 失败或让 BO 落不可见 VRAM 的改动都会导致 Xorg 崩溃或应用 SIGBUS，因为这些路径的失败处理不完善。
+
+
+---
+
+## §11.62 PureLive 长跑卡死的真正根因：transfer_unmap 的 fast_buf 早退泄漏 staging_res（2026-11-30 定案）
+
+### 11.62.1 现象与排查路径
+
+PureLive 播放数秒后 GTT 冲到 1.74GB（ZONE_DMA 硬顶 1770MB）触发 direct reclaim 自旋，渲染线程 100% CPU、画面冻结。此前 8 种"让分配失败得快一点/把压力推向 VRAM"的内核侧策略全部失败（§11.60 之后），证明问题不在分配策略。
+
+应用侧排查（UMD 临时探针 + backtrace + BO-live 计数三步定位）：
+
+1. **资源聚合探针**（按尺寸/格式/usage/bind 统计 create/destroy）：`1918x992 R8G8B8A8_UNORM PIPE_USAGE_STAGING PIPE_BIND_LINEAR` 7.6MB 资源在 35s 内 create=356 / destroy=177 / **live=179**（≈1.36GB），与 GTT 1.74GB 吻合。
+2. **backtrace**（addr2line 解析）：来源为 `glTexSubImage2D`（`_mesa_TexSubImage2D`→`mwv207_transfer_map`）与 **`glReadPixels`**（`read_pixels`→`st_ReadPixels`→`read_rgba_pixels`→`_mesa_map_renderbuffer`→`mwv207_transfer_map`）。
+3. **BO-live 探针**（GEM_CREATE/GEM_CLOSE 计数按尺寸桶）：`[6MB..8MB) create=548 destroy=366 live=182` ≈ 1.38GB —— 泄漏的是 GTT BO 本身。
+
+### 11.62.2 根因（一行代码）
+
+`src/mwv207-umd/drivers/mwv207/mwv207_resource.c` 的 `mwv207_transfer_unmap()`：
+
+```c
+if (trans->fast_buf) {
+   free(trans->fast_buf);
+   trans->fast_buf = NULL;
+   pipe_resource_reference(&trans->base.resource, NULL);
+   slab_free(&ctx->transfer_pool, ptrans);
+   return;              /* <-- 原版在这里早退，从不释放 trans->staging_res */
+}
+```
+
+而 `mwv207_transfer_map()` 的 DMA 回读路径（≥256KB 的 glReadPixels）会创建 7.6MB 的 pdma 资源（`templ.flags |= DRV_PRIV<<2`，落 GTT），并在需要 stride 压紧时 `malloc(packed); trans->fast_buf = packed; trans->staging_res = pdma;`。unmap 走 fast_buf 早退分支只 free 了 packed 副本，**pdma 的 pipe_resource 引用从未释放** —— 每次 glReadPixels 泄漏一个 7.6MB GTT BO。
+
+`mwv207_transfer_map_fast()`（VRAM WC 直读）也设 fast_buf 但不设 staging_res，因此同一个早退分支对它是安全的（修复里的守卫是 no-op）。
+
+### 11.62.3 修复
+
+在 fast_buf 早退分支补上与常规分支一致的释放：
+
+```c
+if (trans->staging_res) {
+   struct mwv207_resource *sres = mwv207_resource(trans->staging_res);
+   ctx->ws->bo_unmap(ctx->ws, sres->bo);
+   if (trans->staging_res->flags & (PIPE_RESOURCE_FLAG_DRV_PRIV<<2)) {
+      struct pipe_resource *keep = NULL;
+      pipe_resource_reference(&keep, &sres->base);
+      mwv207_retire_staging(pctx, keep);   /* 归还环，供 rb_cached 下次复用 */
+   }
+   pipe_resource_reference(&trans->staging_res, NULL);
+}
+```
+
+### 11.62.4 实测（sim 沙箱隔离验证，不碰已装库）
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| GTT 峰值（60s 直播） | 1740 MB | **495 MB（基线）** |
+| GTT 曲线 | 12s 即冲顶并恒定 | 全程平坦 |
+| page allocation failure | 反复 | **0** |
+| failed to create bo | 偶发 | 0 |
+| firstFrame | 664 ms | 539 ms |
+| 渲染线程 ticks/2s | 201（自旋） | 38（健康） |
+
+用 payload-61 实际库（md5 `7e77b0be535c4d7fc2a07657902d3add`）复验 32s 同样 GTT 495MB / alloc_fail=0。
+
+### 11.62.5 结论与边界
+
+- 这是 UMD 侧真实的引用泄漏，不是硬件 limitation：修复后 GTT 稳定在桌面基线（487MB）+ 8MB，直播播放不再挤占 ZONE_DMA。
+- 内核侧 §11.60 的 `mwv207_gem_fault()` errno 修复仍必须保留（它让 GTT 见底时桌面不崩），但已不再是日常触发路径。
+- 此前 8 种内核侧 fast-fail / VRAM 分流策略（§11.60 之后）全部作废，不要重试。
+- 排查方法论：进程级 `MESA_LOADER_DRIVER_OVERRIDE` 沙箱只能证明单进程行为；正式修复必须打包后由所有客户端（尤其 Xorg glamor）共同加载验证。

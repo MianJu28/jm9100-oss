@@ -975,6 +975,24 @@ mwv207_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
    if (trans->fast_buf) {
       free(trans->fast_buf);
       trans->fast_buf = NULL;
+      /* FIX(jm9100-oss): 这个早退分支原来从不释放 trans->staging_res。
+       * 回读 DMA 路径(pdma)在 packing 时设置了 fast_buf, unmap 走这里
+       * 只 free(fast_buf) 就 return, pdma 的 pipe_resource 引用泄漏 ——
+       * 每次 >=256KB 的 glReadPixels 泄漏一个 7.6MB GTT BO。BO-live 探针
+       * 实测 [6MB..8MB) create=548 destroy=366 live=182 ≈ 1.38GB, 正是
+       * GTT 冲到 1.74GB 触发 direct reclaim 自旋的来源。
+       * 这里补上 bo_unmap + 归还 retire 环(供 rb_cached 复用), 与非
+       * fast_buf 分支一致。 */
+      if (trans->staging_res) {
+         struct mwv207_resource *sres = mwv207_resource(trans->staging_res);
+         ctx->ws->bo_unmap(ctx->ws, sres->bo);
+         if (trans->staging_res->flags & (PIPE_RESOURCE_FLAG_DRV_PRIV<<2)) {
+            struct pipe_resource *keep = NULL;
+            pipe_resource_reference(&keep, &sres->base);
+            mwv207_retire_staging(pctx, keep);
+         }
+         pipe_resource_reference(&trans->staging_res, NULL);
+      }
       pipe_resource_reference(&trans->base.resource, NULL);
       slab_free(&ctx->transfer_pool, ptrans);
       return;
