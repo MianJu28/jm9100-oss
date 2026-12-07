@@ -18,7 +18,7 @@ Vulkan 无。
 | dmabuf | 导出 + 导入往返 | `linear` 与 `VIVANTE_SUPER_TILED` 均可导入（Firefox 的 dmabuf 传递依赖它）；`tests/gl-probe/dmabuf.c` 验收 |
 | VA-API 解码 | H.264 ConstrainedBaseline/Main/High、HEVC Main/Main10、VP9 Profile0/Profile2（10-bit） | 全部与软件解码逐字节一致（含跨尺寸参考、`show_existing` 重放帧）；**任意宽度**，含非 128 对齐宽度（PPU 输出 stride 对齐 surface 真实 pitch，§11.63） |
 | VA-API 处理 | `VAProfileNone` + `VAEntrypointVideoProc`（VPP/缩放） | 走 Mesa 通用 compositor，无需驱动侧 codec |
-| JPEG 硬解 | Baseline（8-bit 4:2:0） | 任意宽度按 MCU 行补零真硬解（§11.43），PSNR 66–74 dB；`MWV207_JPEG_NOPAD=1` 可关 |
+| JPEG 硬解 | Baseline（8-bit；实测 4:2:0） | 任意宽度按 MCU 行补零真硬解（§11.43），PSNR 66–74 dB；`MWV207_JPEG_NOPAD=1` 可关 |
 | OpenCL | Rusticl 3.0 | 走同一 Mesa 栈 |
 | 编码 | 不支持 | 本 SKU 无编码硬件块（`has_enc=0`） |
 | VP9 12-bit / H.264 High10/422/444 / AVS/AVS2 | 明确拒绝 | 提交前报错或 `vaSyncSurface` 失败，不挂死、不出脏图 |
@@ -79,6 +79,7 @@ VP9 p1080/p360 与 HEVC p1080 **无回归**。
   `tests/j2d-copy/`），但实测 fill 19.1 GB/s（PE 24.8）、copy 写带宽 7.68 对 blit
   8.76 GB/s，并发时抢显存带宽使 PE 掉 60%，**判定不接入** UMD/present；保留为
   能力与取证资产（`docs/HANDOVER-2D.md`）。
+- **JPEG 仅 baseline**：8-bit、实测 4:2:0，任意宽度；非 baseline（4:4:4 / 12-bit）未实现。
 - **DE 平铺扫描出**：本机镜像不可达，窗口平铺只能靠 UMD 侧“平铺渲染 + 线性影子”。
 - **GTT 容量**：硬件 32 位 DMA 寻址使可用 GTT 只有约 1.7 GB（`ZONE_DMA`）；驱动以
   `gtt_spill_mb`（默认 1200）把大 BO 主动分流到 VRAM，避免 GTT 见底后

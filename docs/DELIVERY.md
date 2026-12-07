@@ -86,13 +86,13 @@ sudo ./switch-mwv207.sh kmd install    # 恢复发行版自带 KMD（重启）
 |---|---|
 | OpenGL / GLES | 4.0（Core+Compat）/ 3.2；EGL、GLX、GBM、Wayland、DRI3 |
 | VA-API 解码 | H.264 ConstrainedBaseline/Main/High（8bit）、HEVC Main/Main10、VP9 Profile0/Profile2（10-bit）；**任意宽度**（非 128 对齐已修，§11.63） |
-| JPEG 硬解 | Baseline（8-bit 4:2:0），任意宽度按 MCU 行补零（§11.43），PSNR 66–74 dB |
+| JPEG 硬解 | Baseline（8-bit；实测 4:2:0），任意宽度按 MCU 行补零（§11.43），PSNR 66–74 dB |
 | VA-API 处理 | `VAProfileNone` + `VAEntrypointVideoProc`（缩放/格式转换，`scale_vaapi`/`format=nv12`） |
 | VDPAU | 解码 + 呈现 |
 | OpenCL | Rusticl 3.0 |
 | 视频输出下载 | `hwdownload`（NV12/P010）、`hwupload`、`vaDeriveImage` |
-| 明确拒绝（不挂死） | VP9 12-bit、H.264 High10/High422/High444、JPEG 非 baseline（4:4:4/12-bit） |
-| 不支持 | 编码（H.264/HEVC/JPEG）、Vulkan、H.264 Multiview/StereoHigh、AVS/AVS2 |
+| 明确拒绝（不挂死） | VP9 12-bit、H.264 High10/High422/High444 |
+| 不支持 | 编码（H.264/HEVC/JPEG）、Vulkan、H.264 Multiview/StereoHigh、AVS/AVS2、JPEG 非 baseline（4:4:4/12-bit） |
 
 ## 7. 性能基线（1920×1080，关闭浏览器，r62）
 
@@ -111,7 +111,7 @@ sudo ./switch-mwv207.sh kmd install    # 恢复发行版自带 KMD（重启）
 ## 8. 已知限制（均为已定性边界，非待办）
 
 1. **编码**：本 SKU 无编码硬件（厂商芯片表 `jmgpu_9100_info.has_enc = 0`，`0x920000` 引擎窗口读回 `0xffffffff`），官方规格只在 JM92/JM1100 提供编码。
-2. **JPEG 硬解边界**：仅 baseline 8-bit 4:2:0（任意宽度）；4:4:4/12-bit 明确拒绝。补零 ECS 末尾必须补 EOI（否则最后一行右侧回卷），见 §11.43。
+2. **JPEG 硬解边界**：仅 baseline 8-bit（实测 4:2:0，任意宽度）；非 baseline（4:4:4/12-bit）未实现。补零 ECS 末尾必须补 EOI（否则最后一行右侧回卷），见 §11.43。
 3. **Vulkan**：厂商包无 ICD、无 `vk*` 入口；Mesa 树无 mwv207 Vulkan 驱动；KMD 的 syncobj 字段仅注释占位。
 4. **2D 引擎**：fill/copy 命令生成与提交链路已打通（`tools/j2d/`），但实测 fill 19.1 GB/s（PE 24.8）、copy 写带宽 7.68 对 blit 8.76 GB/s，并发抢带宽使 PE 掉 60%，**判定不接入** UMD/present（`docs/HANDOVER-2D.md`）。
 5. **DE 平铺扫描出**：`DCREG_FRAME_BUFFER_CONFIG(0x1518)` 在本机镜像不可达，窗口平铺改为 UMD 侧“平铺渲染 + 线性影子”。
