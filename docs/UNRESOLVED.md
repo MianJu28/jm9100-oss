@@ -1,11 +1,13 @@
 # 未修复缺陷与未实现功能 · 总清单
 
-> ⚠️ **本节版本行已过时（2026-11-21 02:4x 收尾重测时更新）**：当前实际运行的是
-> git HEAD `c1641ee`、KMD srcversion `81D3472E4E48CA5F9A39C89`（`gtt_spill_mb=800`）、
-> 载荷 `payload-53`（DRI `df1878c5…`、VA `9a393ffe…`，已安装生效）、DDX `8f9305e7…`。
-> 全部功能回归在 2026-11-21 02:4x 重跑全绿（JPEG 16 宽度+DRI、2D fill/copy 四尺寸、
-> VP9/H.264/H.265 软硬 md5 全 MATCH），性能基线见主文档 §11.57。下面这段 r33/C588E967
-> 的描述保留作历史。最新状态见 `docs/HANDOFF-20261120.md` 版本表。
+> ✅ **版本行已更新（2026-12-07）**：当前运行 git HEAD `425700c`、内核
+> `6.6.159-arm64-desktop-hwe`、KMD srcversion `258733717D337A0A5728C14`、载荷
+> `payload-62`（活动栈 `oss-62`；DRI `43d1c092…`、VA `14a35251…`，已安装生效）、
+> DDX `8f9305e7…`、glamor `5306a7d5…`。r62 回归：`tests/verify-installed.sh`
+> → PASS=21 FAIL=0 SKIP=3（`DISPLAY=:0`）、`tests/jpeg-width/check.sh` 16 宽度 PASS、
+> H.264 非 128 对齐宽度 10/10 与软解逐字节一致、VP9/HEVC 无回归、2D fill/copy 4/4 PASS。
+> 性能基线见 `README.md`「性能基线」。下面 r33/C588E967 的描述保留作历史；
+> 版本表以 `docs/DELIVERY.md` §1 为准。
 >
 > 汇总截至 **2026-11-13 12:40**（运行中的 UMD 是 **r33**（`payload-46/VERSION =
 > 24.1.2-fullstack-r33`，2026-11-13 12:35 安装；DRI `568baf7f566f3a0b478a59533fd590f4`、
