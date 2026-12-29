@@ -15,16 +15,26 @@
 #   1) 环境变量 MESA_HOST
 #   2) tools/mesa-host.conf 里的 MESA_HOST=...
 #   3) mesa-host/mesa-24.1.2                     ← `mesa-host.sh adopt` 的产出（推荐）
-#   4) ref/oh-mesa/User_source_code/mesa-24.1.2  ← 旧位置，仅兼容，会提示迁移
+#   4) ref/oh-mesa/User_source_code/mesa-24.1.2  ← 旧位置，仅兼容
 #   构建目录：MESA_BUILD → 配置 → <宿主>/build-full
 #   glvnd 树：MESA_GLVND_BUILD → 配置 → <宿主>/build-glvnd
 #
+# 离开 ref/oh-mesa 的标准流程（一次）
+#   tools/mesa-host.sh adopt     # 拷源码+ .git（约 155MB，排 build-*）到 mesa-host/，
+#                                # 重建两条软链，并从旧构建树反推 meson 参数
+#   tools/mesa-host.sh setup     # 按参数 meson setup build-full / build-glvnd
+#   ninja -C mesa-host/mesa-24.1.2/build-full        # 全量重编一次（30–60 分钟）
+#   ninja -C mesa-host/mesa-24.1.2/build-glvnd       # 出 libEGL_jm.so 用
+#   为什么要拷 .git：Mesa 把 `24.1.2 (git-<sha>)` 编进每个库，没有 .git 时戳会退化成
+#   `24.1.2`，sim / make-payload 的版本戳自检和 DRI 的 "same build" 检查都会失灵。
+#
 # 用法
 #   tools/mesa-host.sh path | build | glvnd   只打印解析结果（给脚本用）
-#   tools/mesa-host.sh status                 宿主 / 构建树 / 链接 / 版本戳摘要
+#   tools/mesa-host.sh status                 宿主 / 来源 / 构建树 / 链接 / 版本戳摘要
 #   tools/mesa-host.sh link                   确保 src/gallium/{drivers,winsys}/mwv207 软链正确
 #   tools/mesa-host.sh check                  link + FIX 标记 + VA 前端无残留改动
-#   tools/mesa-host.sh adopt [--from DIR]     在 mesa-host/ 下立一份独立宿主（只拷源码）
+#   tools/mesa-host.sh adopt [--from DIR] [--no-git]
+#   tools/mesa-host.sh setup [--glvnd]
 #   source tools/mesa-host.sh                 只加载函数（build-umd.sh 等复用）
 # =============================================================================
 set -euo pipefail
@@ -146,7 +156,7 @@ mh_status() {
    glvnd=$(mh_glvnd_build)
    echo "宿主树  : $host"
    echo "宿主来源: $(mh_host_origin)"
-   echo "构建树  : $build $([ -d "$build" ] && echo '(存在)' || echo '(缺失：需 meson setup)')"
+   echo "构建树  : $build $([ -d "$build" ] && echo '(存在)' || echo '(缺失：需 setup)')"
    echo "glvnd树 : $glvnd $([ -d "$glvnd" ] && echo '(存在)' || echo '(缺失)')"
    for pair in "drivers/mwv207" "winsys/mwv207"; do
       dst="$host/src/gallium/$pair"
@@ -164,13 +174,42 @@ mh_status() {
    echo "版本戳  : ${stamp:-（构建树里还没有 libGL）}"
 }
 
-# 在 mesa-host/ 下立一份独立宿主：只拷源码（~130MB），不拷 build-*/ 与 .git/
+# 从旧构建树的 intro-buildoptions.json 反推 meson 参数。
+# 只取 section=user 的工程选项（core 是 meson 内建项：install_umask 之类不能原样回放），
+# 补回 -Dbuildtype=debugoptimized；meson CLI 不接受 -Dx=[]，空数组写成 -Dx=。
+mh_make_args() {
+   local json=$1 out=$2
+   python3 - "$json" "$out" <<'PY'
+import json, shlex, sys
+src, out = sys.argv[1], sys.argv[2]
+args = [shlex.quote("-Dbuildtype=debugoptimized")]
+for o in json.load(open(src)):
+    if o.get("section") != "user":
+        continue
+    v, name = o.get("value"), o["name"]
+    if v is None or v == "auto":
+        continue
+    if isinstance(v, bool):
+        s = "true" if v else "false"
+    elif isinstance(v, list):
+        s = ",".join(map(str, v))
+    else:
+        s = str(v)
+        if s == "":
+            continue
+    args.append(shlex.quote("-D%s=%s" % (name, s)))
+open(out, "w").write(" ".join(args) + "\n")
+PY
+}
+
+# 在 mesa-host/ 下立一份独立宿主：拷源码（含 .git，版本戳要用），不拷 build-*/
 mh_adopt() {
-   local from="" dst="$_MH_DEFAULT" opts
+   local from="" dst="$_MH_DEFAULT" no_git=0 src_build
    while [ $# -gt 0 ]; do
       case "$1" in
          --from) [ $# -ge 2 ] || mh_die "--from 需要参数"; from=$2; shift 2 ;;
          --from=*) from=${1#--from=}; shift ;;
+         --no-git) no_git=1; shift ;;
          *) mh_die "adopt: 未知参数 $1" ;;
       esac
    done
@@ -178,68 +217,70 @@ mh_adopt() {
    [ -n "$from" ] || mh_die "adopt 需要源树：--from <Mesa 24.1.2 树>"
    from=$(mh_abs "$from")
    [ -f "$from/meson.build" ] || mh_die "源树不是 Mesa 源码树：$from"
+
    if [ -f "$dst/meson.build" ]; then
-      mh_info "目标已存在，只校验链接：$dst"
+      mh_info "目标已存在，只校验链接与参数文件：$dst"
    else
-      mh_warn "复制源码到 $dst（排除 build-*/ 与 .git/）"
+      local excl=(--exclude 'build-*')
+      [ "$no_git" = 1 ] && excl+=(--exclude '.git/')
+      mh_warn "复制源码到 $dst（排除 build-*，.git $([ "$no_git" = 1 ] && echo 排除 || echo 保留)）"
       mkdir -p "$dst"
       if command -v rsync >/dev/null 2>&1; then
-         rsync -a --exclude 'build-*' --exclude '.git/' "$from/" "$dst/"
+         rsync -a "${excl[@]}" "$from/" "$dst/"
       else
-         tar -C "$from" -cf - --exclude='build-*' --exclude='.git' . | tar -C "$dst" -xf -
+         tar -C "$from" --exclude='build-*' $( [ "$no_git" = 1 ] && printf '%s' "--exclude=.git/" ) -cf - . | tar -C "$dst" -xf -
       fi
       mh_info "源码已就位"
    fi
    MESA_HOST="$dst" mh_link
 
-   opts="$from/build-full/meson-info/intro-buildoptions.json"
-   if [ -f "$opts" ]; then
-      python3 - "$opts" "$(dirname "$dst")/meson-args.txt" <<'PY'
-import json, shlex, sys
-src, out = sys.argv[1], sys.argv[2]
-args, seen = [], set()
-for o in json.load(open(src)):
-    # section=user 才是 Mesa 自己的 174 个选项里的工程选项；core 是 meson 内建项
-    # （install_umask 之类不能原样回放：它是八进制字符串，introspect 给的是十进制整数）
-    if o.get("section") != "user":
-        continue
-    v = o.get("value")
-    name = o["name"]
-    if v is None or v == "auto":
-        continue
-    if isinstance(v, bool):
-        s = "true" if v else "false"
-    elif isinstance(v, list):
-        # meson CLI 不接受 -Dx=[]，空数组要写成 -Dx=（留空即空列表）
-        s = ",".join(map(str, v))
-    else:
-        s = str(v)
-        if s == "":
-            continue
-    seen.add(name)
-    args.append(shlex.quote("-D%s=%s" % (name, s)))
-# buildtype 是 core 项，但决定了 -O 级别，单独补回（mesa 默认即 debugoptimized）
-args.insert(0, shlex.quote("-Dbuildtype=debugoptimized"))
-open(out, "w").write(" ".join(args) + "\n")
-PY
-      mh_info "meson 参数已生成：$(dirname "$dst")/meson-args.txt"
-      cat <<EOF
+   # 参数文件与构建树同级：mesa-host/meson-args.txt、mesa-host/meson-args-glvnd.txt
+   local base; base="$(dirname "$dst")"
+   for pair in "build-full:meson-args.txt" "build-glvnd:meson-args-glvnd.txt"; do
+      src_build="$from/${pair%%:*}"
+      if [ -f "$src_build/meson-info/intro-buildoptions.json" ]; then
+         mh_make_args "$src_build/meson-info/intro-buildoptions.json" "$base/${pair#*:}"
+         mh_info "meson 参数已生成：$base/${pair#*:}"
+      else
+         mh_warn "源树没有 $src_build/meson-info/intro-buildoptions.json，${pair#*:} 需手工准备"
+      fi
+   done
 
-下一步（一次）：
-  cd $_MH_W
-  meson setup $(dirname "$dst")/build-full "$dst" \$(cat $(dirname "$dst")/meson-args.txt)
-  ninja -C $(dirname "$dst")/build-full
+   cat <<EOF
 
-之后 build-umd.sh / make-payload.sh 会自动优先用 mesa-host/ 这份宿主，不再碰 ref/oh-mesa。
+下一步（一次，全量重编约 30–60 分钟）：
+  tools/mesa-host.sh setup
+  ninja -C "$base/mesa-24.1.2/build-full"
+  ninja -C "$base/mesa-24.1.2/build-glvnd"
+
+之后 build-umd.sh / make-payload.sh 自动优先用 mesa-host/ 这份宿主，ref/oh-mesa 可以删。
 EOF
+}
+
+mh_setup() {
+   local host base full glvnd args
+   host=$(mh_host)
+   base="$(dirname "$host")"
+   full=$(mh_build)
+   glvnd=$(mh_glvnd_build)
+   if [ -d "$full/build.ninja" ] || [ -d "$full" ]; then
+      mh_info "构建树已存在：$full"
    else
-      mh_warn "源树的 build-full 里没有 intro-buildoptions.json，meson 参数需手工给"
-      cat <<EOF
-
-下一步（一次）：
-  meson setup $(dirname "$dst")/build-full "$dst" <你原来的 -D 选项>
-  ninja -C $(dirname "$dst")/build-full
-EOF
+      args="$base/meson-args.txt"
+      [ -f "$args" ] || mh_die "缺 $args（先跑 adopt）"
+      mh_info "meson setup $full"
+      # shellcheck disable=SC2046  # 参数文件里每个 -D 都已 shlex 转义
+      meson setup "$full" "$host" $(cat "$args")
+   fi
+   args="$base/meson-args-glvnd.txt"
+   if [ -d "$glvnd" ]; then
+      mh_info "glvnd 构建树已存在：$glvnd"
+   elif [ -f "$args" ]; then
+      mh_info "meson setup $glvnd"
+      # shellcheck disable=SC2046
+      meson setup "$glvnd" "$host" $(cat "$args")
+   else
+      mh_warn "没有 $args，跳过 glvnd 树（make-payload 会缺 libEGL_jm.so.0.0.0）"
    fi
 }
 
@@ -254,7 +295,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       link)   mh_link ;;
       check)  mh_link; mh_check ;;
       adopt)  mh_adopt "$@" ;;
-      -h|--help|help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
+      setup)  mh_setup ;;
+      -h|--help|help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
       *) mh_die "未知子命令: $cmd（试 --help）" ;;
    esac
 fi

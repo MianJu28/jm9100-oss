@@ -239,7 +239,7 @@ glTexImage2D → st_TexImage/st_TexSubImage
 
 ## 7. 构建、安装与加载
 
-**目录约定**：驱动源码在 `src/mwv207-umd/`。驱动没有独立构建系统，必须挂进一棵 Mesa 24.1.2 “宿主树”的 `src/gallium/{drivers,winsys}/mwv207`（符号链接）才能编译。宿主位置统一由 `tools/mesa-host.sh` 解析（`MESA_HOST` → `tools/mesa-host.conf` → `mesa-host/mesa-24.1.2` → `ref/oh-mesa/User_source_code/mesa-24.1.2`），不再写死在构建脚本里；`ref/oh-mesa/` 只是第三方参考材料，`tools/mesa-host.sh adopt` 可换成仓库内 `mesa-host/` 的独立宿主。
+**目录约定**：驱动源码在 `src/mwv207-umd/`。驱动没有独立构建系统，必须挂进一棵 Mesa 24.1.2 “宿主树”的 `src/gallium/{drivers,winsys}/mwv207`（符号链接）才能编译。宿主位置统一由 `tools/mesa-host.sh` 解析（`MESA_HOST` → `tools/mesa-host.conf` → `mesa-host/mesa-24.1.2` → `ref/oh-mesa/User_source_code/mesa-24.1.2`），不再写死在构建脚本里；`ref/oh-mesa/` 只是第三方参考材料，`tools/mesa-host.sh adopt` + `setup`（+ 一次全量 ninja）可换成仓库内 `mesa-host/` 的独立宿主，之后 `ref/oh-mesa/` 可删。
 
 ```bash
 # 1) 配置（首次；这一套选项是"能装进 switch-mwv207.sh 布局"的唯一组合）

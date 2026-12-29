@@ -29,8 +29,11 @@ MWV207/JM9100 写的驱动，由 oh-mesa 移植接到 Mesa 24.1.2 上。
 ```bash
 tools/mesa-host.sh status          # 宿主 / 构建树 / 链接 / 版本戳一览
 tools/mesa-host.sh adopt --from ref/oh-mesa/User_source_code/mesa-24.1.2
-# 只拷源码（约 130MB，不拷 build-* 与 .git）；按它打印的命令 meson setup + ninja 一次，
-# 之后 build-umd.sh / make-payload.sh 自动优先用 mesa-host/ 这份宿主
+tools/mesa-host.sh setup           # 按旧树反推的参数 meson setup build-full / build-glvnd
+ninja -C mesa-host/mesa-24.1.2/build-full && ninja -C mesa-host/mesa-24.1.2/build-glvnd
+# 拷的是源码 + .git（约 155MB，排除 build-*）：Mesa 把 "24.1.2 (git-<sha>)" 编进每个库，
+# 缺 .git 会退化成纯 "24.1.2"，载荷版本戳自检与 DRI 的 same-build 检查都会失灵。
+# 完成后 build-umd.sh / make-payload.sh 自动优先用 mesa-host/，ref/oh-mesa 可以删。
 ```
 
 ## 构建
