@@ -4,6 +4,9 @@
 #
 # 用法:
 #   tools/build-umd.sh            # 编译（默认）= 自动准备宿主 + check + ninja
+#   UMD_SDK=1 tools/build-umd.sh build   # 用独立 SDK 编译（无需 Mesa 源码树）
+#   tools/build-umd.sh sdk-pack   # 从宿主构建树生成独立 SDK（tools/umd-sdk.sh pack）
+#   tools/build-umd.sh sdk-build  # 用独立 SDK 编译并链接 4 个 UMD .so
 #   tools/build-umd.sh check      # 只校验宿主链接与源码标记
 #   tools/build-umd.sh relink     # 只修复宿主树里的软链（= mesa-host.sh link）
 #   tools/build-umd.sh sim        # 把构建产物装配成 /tmp/mwv207-sim
@@ -15,6 +18,7 @@
 # 想禁掉自动 adopt: MH_NO_BOOTSTRAP=1 tools/build-umd.sh build
 #
 # 环境变量: SIM_DIR（sim 输出目录，默认 /tmp/mwv207-sim）
+#           UMD_SDK_DIR（SDK 目录，默认 umd-sdk）、UMD_SDK_OUT（SDK 产物目录）
 # =============================================================================
 set -euo pipefail
 
@@ -35,7 +39,14 @@ cmd=${1:-build}
 case "$cmd" in
    relink)  "$W/tools/mesa-host.sh" link ;;
    check)   "$W/tools/mesa-host.sh" check ;;
+   sdk-pack) shift; "$W/tools/umd-sdk.sh" pack "$@" ;;
+   sdk-build) shift; "$W/tools/umd-sdk.sh" build "$@" ;;
    build)
+      # 独立 SDK 路径：完全不碰 mesa-host/、ref/oh-mesa、MESA_HOST
+      if [ -n "${UMD_SDK:-}" ] && [ "$UMD_SDK" != 0 ]; then
+         "$W/tools/umd-sdk.sh" build
+         exit 0
+      fi
       # adopt → setup → ninja 一条龙：冷机器/新 clone 上直接跑这一条就能出产物，
       # 已有独立宿主时 adopt/setup 都是空操作。
       mh_bootstrap
@@ -111,5 +122,6 @@ case "$cmd" in
    *)
       sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
       echo "用法: $(basename "$0") [build|relink|check|sim]"
+      echo "  或: UMD_SDK=1 tools/build-umd.sh build | tools/build-umd.sh sdk-pack | sdk-build"
       exit 1 ;;
 esac

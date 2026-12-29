@@ -37,3 +37,6 @@ tests/overlay-probe/overlay-probe
 # 独立的 Mesa 构建宿主（tools/mesa-host.sh adopt 的产出）与它的本地配置
 /mesa-host/
 /tools/mesa-host.conf
+
+# UMD 独立构建 SDK（tools/umd-sdk.sh pack 的产出，含预编译 Mesa 静态库）
+/umd-sdk/
