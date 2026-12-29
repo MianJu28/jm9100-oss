@@ -262,23 +262,23 @@ EOF
 # 已经有 mesa-host/ 时是纯空操作（只 stat 几个路径），不会拖慢日常增量编译。
 # MH_NO_BOOTSTRAP=1 可禁用自动 adopt（CI 里想显式控制时用）。
 mh_bootstrap() {
+   local explicit=0
+   [ -n "${MESA_HOST:-}" ] && explicit=1
+   [ "$explicit" = 0 ] && [ -n "$(mh_conf MESA_HOST)" ] && explicit=1
+
    if [ "${MH_NO_BOOTSTRAP:-0}" = "1" ]; then
+      mh_host >/dev/null
+   elif [ "$explicit" = 1 ]; then
+      # 显式指定了外部宿主（环境变量或 tools/mesa-host.conf）：尊重它，直接拿它构建，
+      # 不往仓库里 adopt、不需要 mesa-host/ 目录。
       mh_host >/dev/null
    elif [ -f "$_MH_DEFAULT/meson.build" ]; then
       : # 已是独立宿主
    else
-      local src=""
-      if [ -n "${MESA_HOST:-}" ]; then
-         src="$(mh_abs "$MESA_HOST")"
-         [ -f "$src/meson.build" ] || mh_die "MESA_HOST 不是 Mesa 源码树：$src"
-      fi
-      if [ -z "$src" ] && [ -f "$_MH_LEGACY/meson.build" ]; then
-         src="$_MH_LEGACY"
-      fi
-      [ -n "$src" ] || mh_die "没有可用的 Mesa 24.1.2 宿主树：设 MESA_HOST=<树>、写 tools/mesa-host.conf，或把树放到 mesa-host/mesa-24.1.2"
+      local src="$_MH_LEGACY"
+      [ -f "$src/meson.build" ] || mh_die "没有可用的 Mesa 24.1.2 宿主树：设 MESA_HOST=<树>、写 tools/mesa-host.conf，或把树放到 mesa-host/mesa-24.1.2"
       mh_adopt --from "$src" --quiet
-      # 刚 adopt 出来就必须钉住它：否则 MESA_HOST 还指着旧树，mh_setup 会把
-      # 构建树配到旧树里（实测踩过：产物落在 ref/oh-mesa，mesa-host/ 里只有源码）
+      # 刚 adopt 出来就必须钉住它：否则若外部还设了 MESA_HOST，mh_setup 会配到那棵树上
       export MESA_HOST="$_MH_DEFAULT"
    fi
    mh_setup
