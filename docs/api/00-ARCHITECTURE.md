@@ -239,12 +239,11 @@ glTexImage2D → st_TexImage/st_TexSubImage
 
 ## 7. 构建、安装与加载
 
-**目录约定**：驱动源码在 `src/mwv207-umd/`，上游 Mesa 树在 `ref/oh-mesa/User_source_code/mesa-24.1.2/`（只读参考 + 构建宿主），后者的 `src/gallium/{drivers,winsys}/mwv207` 是指向 `src/mwv207-umd` 的符号链接。
+**目录约定**：驱动源码在 `src/mwv207-umd/`。驱动没有独立构建系统，必须挂进一棵 Mesa 24.1.2 “宿主树”的 `src/gallium/{drivers,winsys}/mwv207`（符号链接）才能编译。宿主位置统一由 `tools/mesa-host.sh` 解析（`MESA_HOST` → `tools/mesa-host.conf` → `mesa-host/mesa-24.1.2` → `ref/oh-mesa/User_source_code/mesa-24.1.2`），不再写死在构建脚本里；`ref/oh-mesa/` 只是第三方参考材料，`tools/mesa-host.sh adopt` 可换成仓库内 `mesa-host/` 的独立宿主。
 
 ```bash
 # 1) 配置（首次；这一套选项是"能装进 switch-mwv207.sh 布局"的唯一组合）
-meson setup ref/oh-mesa/User_source_code/mesa-24.1.2/build-full \
-  ref/oh-mesa/User_source_code/mesa-24.1.2 \
+meson setup "$(tools/mesa-host.sh build)" "$(tools/mesa-host.sh path)" \
   -Dgallium-drivers=mwv207 -Dvulkan-drivers= \
   -Dplatforms=x11,wayland -Dglx=dri -Ddri3=enabled -Dgbm=enabled -Degl=enabled \
   -Dglvnd=disabled -Dgles1=enabled -Dgles2=enabled -Dshared-glapi=enabled \
@@ -256,8 +255,7 @@ meson setup ref/oh-mesa/User_source_code/mesa-24.1.2/build-full \
   --buildtype=debugoptimized
 
 # glvnd 版（产出 EGL ICD libEGL_jm.so.0.0.0，由 /usr/share/glvnd/egl_vendor.d/10_mwv207.json 引用）
-meson setup ref/oh-mesa/User_source_code/mesa-24.1.2/build-glvnd \
-  ref/oh-mesa/User_source_code/mesa-24.1.2 -Dgallium-drivers=mwv207 \
+meson setup "$(tools/mesa-host.sh glvnd)" "$(tools/mesa-host.sh path)" -Dgallium-drivers=mwv207 \
   -Dglvnd=enabled -Dglvnd-vendor-name=jm -Dgles1=enabled -Dgles2=enabled ...
 
 # 2) 构建（先保证符号链接在，再编）

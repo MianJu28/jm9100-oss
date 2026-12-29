@@ -1,0 +1,9 @@
+# tools/mesa-host.conf —— 可选：固定上游 Mesa 构建宿主的位置
+# 复制成 tools/mesa-host.conf 后生效（该文件被 .gitignore 忽略，按机器不同而不同）。
+# 不写这份文件时，mesa-host.sh 按 MESA_HOST → mesa-host/mesa-24.1.2 →
+# ref/oh-mesa/User_source_code/mesa-24.1.2 的顺序查找。
+#
+# 相对路径按仓库根解析。
+#MESA_HOST=mesa-host/mesa-24.1.2
+#MESA_BUILD=mesa-host/mesa-24.1.2/build-full
+#MESA_GLVND_BUILD=mesa-host/mesa-24.1.2/build-glvnd

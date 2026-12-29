@@ -32,7 +32,7 @@
 |---|---|
 | 发行版 | Deepin 25 aarch64（Debian 系） |
 | 内核 | 6.6.159-arm64-desktop-hwe + 对应 headers（编译 DKMS 模块） |
-| Mesa | 24.1.2（`ref/oh-mesa/User_source_code/mesa-24.1.2` 构建树） |
+| Mesa | 24.1.2（构建宿主树；位置见 `tools/mesa-host.sh status`） |
 | libva | 1.22（`vainfo` 报 libva 2.19.0） |
 | 其他 | `drm` headers、Xorg 21.1（glamor）、`systemd`（scope/看门狗） |
 

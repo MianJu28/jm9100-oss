@@ -28,11 +28,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-BUILD="$ROOT/ref/oh-mesa/User_source_code/mesa-24.1.2/build-full"
+# 构建树 / glvnd 树的位置统一由 tools/mesa-host.sh 解析，不再写死 ref/oh-mesa
+#（可用 MESA_HOST / MESA_BUILD / MESA_GLVND_BUILD 或 -b/-g 覆盖）
+. "$ROOT/tools/mesa-host.sh"
+BUILD="$(mh_build)"
 # glvnd 版构建树: 提供 EGL 的 ICD (libEGL_jm.so.0.0.0)。它必须与本载荷同源
 # (同一个 HEAD), 否则装上去会被 DRI 的版本戳检查拒绝:
 #   libEGL fatal: DRI driver not from this Mesa build ('…git-b2ab2c9da2' vs '…git-9466c83cfc')
-GLVND="$ROOT/ref/oh-mesa/User_source_code/mesa-24.1.2/build-glvnd"
+GLVND="$(mh_glvnd_build)"
 FROM=""
 OUT=""
 VER=""

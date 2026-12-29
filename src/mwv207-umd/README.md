@@ -17,21 +17,31 @@
 ## 与上游的关系
 
 `drivers/mwv207` 与 `winsys/mwv207` **不是 Mesa 上游代码**，是景美（JingJiaMicro）为
-MWV207/JM9100 写的驱动，由 oh-mesa 移植接到 Mesa 24.1.2 上。所以这里的“上游参考”指的是：
+MWV207/JM9100 写的驱动，由 oh-mesa 移植接到 Mesa 24.1.2 上。
 
-- `ref/oh-mesa/User_source_code/mesa-24.1.2/` —— 整个 Mesa 24.1.2 树（只读参考 + 构建宿主）。
-  本目录通过符号链接挂进它的 `src/gallium/drivers/mwv207` 与 `src/gallium/winsys/mwv207`，
-  meson 构建时无感。
+驱动没有独立构建系统：必须挂进一棵 Mesa 24.1.2 源码树（下称“宿主树”）的
+`src/gallium/{drivers,winsys}/mwv207`（符号链接），meson 才能把它编进
+`libGL/libEGL/libmwv207_dri.so`。宿主树的位置不再写死在脚本里，统一由
+`tools/mesa-host.sh` 解析（顺序：`MESA_HOST` → `tools/mesa-host.conf` →
+`mesa-host/mesa-24.1.2` → `ref/oh-mesa/User_source_code/mesa-24.1.2`）。
+`ref/` 是第三方参考材料（`.gitignore` 忽略、随时可清理），推荐在仓库内立一份独立宿主：
+
+```bash
+tools/mesa-host.sh status          # 宿主 / 构建树 / 链接 / 版本戳一览
+tools/mesa-host.sh adopt --from ref/oh-mesa/User_source_code/mesa-24.1.2
+# 只拷源码（约 130MB，不拷 build-* 与 .git）；按它打印的命令 meson setup + ninja 一次，
+# 之后 build-umd.sh / make-payload.sh 自动优先用 mesa-host/ 这份宿主
+```
 
 ## 构建
 
 ```bash
-# 1) 确保链接在（若上游树被重新克隆过，需要重建）
-ls -l ref/oh-mesa/User_source_code/mesa-24.1.2/src/gallium/drivers/mwv207   # 应为符号链接
-./tools/build-umd.sh relink        # 不在或指错时修复
+# 1) 校验宿主链接与源码标记（宿主被重新克隆/覆盖时，relink 会重建软链）
+./tools/build-umd.sh check
+./tools/build-umd.sh relink        # 仅在链接丢失时
 
-# 2) 增量编译（配置已在 build-full 里）
-./tools/build-umd.sh               # = ninja -C <mesa>/build-full
+# 2) 增量编译（构建目录 = tools/mesa-host.sh build 打印的路径）
+./tools/build-umd.sh               # = ninja -C <宿主>/build-full（跑两遍）
 
 # 3) 出载荷并部署
 ./tools/make-payload.sh -v <版本>

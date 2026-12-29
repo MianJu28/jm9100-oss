@@ -1,83 +1,46 @@
 #!/bin/bash
-# 构建我们维护的 MWV207 用户态驱动（源码在 src/mwv207-umd）
+# =============================================================================
+# build-umd.sh —— 增量编译 mwv207 UMD（宿主 = Mesa 24.1.2 源码树）
 #
-# 为什么要这个脚本：
-#   驱动源码 2026-11-02 起从上游 oh-mesa 树里搬出来了，改由 src/mwv207-umd 维护，
-#   上游树里只留符号链接。上游树一旦被重新克隆/覆盖，链接就会丢，构建会莫名其妙
-#   地在“旧代码”上跑（或直接找不到驱动目录）。这里先保证链接正确再编译。
+# 用法:
+#   tools/build-umd.sh            # 编译（默认；= mesa-host.sh check + ninja×2）
+#   tools/build-umd.sh check      # 只校验宿主链接与源码标记
+#   tools/build-umd.sh relink     # 只修复宿主树里的软链（= mesa-host.sh link）
+#   tools/build-umd.sh sim        # 把构建产物装配成 /tmp/mwv207-sim
+#
+# 上游宿主不归本脚本管: 宿主在哪、软链对不对、构建目录在哪，统一由
+# tools/mesa-host.sh 解析（顺序: MESA_HOST → tools/mesa-host.conf →
+# mesa-host/mesa-24.1.2 → ref/oh-mesa/...）。要彻底离开 ref/:
+#   tools/mesa-host.sh adopt --from ref/oh-mesa/User_source_code/mesa-24.1.2
+#
+# 环境变量: SIM_DIR（sim 输出目录，默认 /tmp/mwv207-sim）
+# =============================================================================
 set -euo pipefail
 
-W=$(cd "$(dirname "$0")/.." && pwd)
-MESA=${MESA_SRC:-$W/ref/oh-mesa/User_source_code/mesa-24.1.2}
-BUILD=${MESA_BUILD:-$MESA/build-full}
-OURS=$W/src/mwv207-umd
+W="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+OURS="$W/src/mwv207-umd"
+# shellcheck source=tools/mesa-host.sh
+. "$W/tools/mesa-host.sh"
 
-die() { echo "[FAIL] $*" >&2; exit 1; }
+die() { echo "错误: $*" >&2; exit 1; }
 info() { echo "[ OK ] $*"; }
 
 [ -d "$OURS/drivers/mwv207" ] || die "找不到源码: $OURS/drivers/mwv207"
-[ -f "$MESA/meson.build" ] || die "找不到上游树: $MESA（用 MESA_SRC= 指路）"
+BUILD="$(mh_build)"
 
-relink() {
-   local fixed=0
-   for pair in "drivers/mwv207" "winsys/mwv207"; do
-      local dst="$MESA/src/gallium/$pair" src="$OURS/$pair"
-      if [ -L "$dst" ] && [ "$(readlink -f "$dst")" = "$(readlink -f "$src")" ]; then
-         continue
-      fi
-      if [ -e "$dst" ] && [ ! -L "$dst" ]; then
-         # 上游树里是一份真实目录：先确认它不是我们改过的那份，再替换
-         if grep -rqs 'FIX(jm9100-oss)' "$dst"; then
-            die "$dst 是含我们改动的真实目录，请先人工比对再搬";
-         fi
-         echo "  备份上游原始目录: $dst.orig"
-         mv "$dst" "$dst.orig"
-      fi
-      ln -sfn "$(realpath --relative-to="$(dirname "$dst")" "$src")" "$dst"
-      info "已链接 $pair"
-      fixed=1
-   done
-   [ "$fixed" = 0 ] && info "链接均正确"
-   return 0
-}
-
-verify_links() {
-   for pair in "drivers/mwv207" "winsys/mwv207"; do
-      local dst="$MESA/src/gallium/$pair"
-      [ -L "$dst" ] || die "$dst 不是符号链接（构建会用到错误代码）"
-      [ -d "$dst/" ] || die "$dst 断链"
-   done
-   # FIX 标记必须能在构建路径上看到，否则说明编译的不是我们的代码
-   local n; n=$(grep -rl 'FIX(jm9100-oss)' "$MESA/src/gallium/drivers/mwv207" 2>/dev/null | wc -l)
-   [ "$n" -gt 0 ] || die "构建路径上看不到 FIX(jm9100-oss) 标记，源码可能不是我们的"
-   info "构建路径校验通过（含 FIX 标记的文件: $n）"
-}
-
-# 曾经这里要打一支 Mesa 前端补丁：VA 在 vaCreateContext 阶段拒绝 MCU 列数不
-# 满足 8 对齐的 JPEG 宽度（docs §11.42）。驱动侧改成"码流补零 MCU"后
-# （docs §11.43），前端不需要任何改动 —— 反过来，残留的拒绝会让新能力永远
-# 用不上（非对齐宽度根本到不了驱动）。所以这里做反向检查：谁把旧补丁又打
-# 回去，构建直接报错。
-verify_va_frontend_clean() {
-   local f="$MESA/src/gallium/frontends/va/context.c"
-   [ -f "$f" ] || die "找不到 VA 前端源码: $f"
-   if grep -qF "MWV207 的 JPEG 硬解只认" "$f"; then
-      die "ref/oh-mesa 的 VA 前端还留着旧的 JPEG 宽度拒绝（docs §11.43 已撤销）: 先 cd $MESA && git checkout -- src/gallium/frontends/va/context.c"
-   fi
-   info "VA 前端无残留改动（JPEG 宽度拒绝已撤销）"
-}
+# 原先这里的 relink / verify_links / verify_va_frontend_clean 已搬进
+# tools/mesa-host.sh —— 本脚本不再直接改上游树，只调用它。
 
 cmd=${1:-build}
 case "$cmd" in
-   relink)  relink; verify_links ;;
-   check)   verify_links; verify_va_frontend_clean ;;
+   relink)  "$W/tools/mesa-host.sh" link ;;
+   check)   "$W/tools/mesa-host.sh" check ;;
    build)
-      relink; verify_links; verify_va_frontend_clean
-      [ -d "$BUILD" ] || die "构建目录不存在: $BUILD（先按 docs/api/00-ARCHITECTURE.md 配置 meson）"
-      # ninja 要跑两遍：build.ninja 里 git_sha1.h 是“每次构建都可能重新生成”
-      # 的自定义命令（版本戳），而 ninja 1.12 在这一条边上会跑完它就返回 0 ——
-      # 后面真正该重编的 60 多条边一条都不跑，改动静默失联（曾被这个坑误导，
-      # 以为驱动代码没生效）。第二遍必然干净，且干净时几乎不耗时。
+      "$W/tools/mesa-host.sh" check
+      [ -d "$BUILD" ] || die "构建目录不存在: $BUILD（meson setup 见 tools/mesa-host.sh status 的提示）"
+      # ninja 要跑两遍: build.ninja 里 git_sha1.h 是"每次构建都可能重新生成"的
+      # 自定义命令（版本戳），ninja 1.12 在这条边上会跑完它就返回 0 —— 后面真正
+      # 该重编的边一条都不跑，改动静默失联（曾被坑过，以为驱动没生效）。
       ninja -C "$BUILD" || die "ninja 失败"
       ninja -C "$BUILD" || die "ninja 失败（第二遍）"
       info "产物: $BUILD/src/gallium/targets/dri/libmwv207_dri.so"

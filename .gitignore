@@ -33,3 +33,7 @@ tests/gltest-mwv207
 tests/present-bench/present-bench
 tests/present-xcb/present-xcb
 tests/overlay-probe/overlay-probe
+
+# 独立的 Mesa 构建宿主（tools/mesa-host.sh adopt 的产出）与它的本地配置
+/mesa-host/
+/tools/mesa-host.conf
