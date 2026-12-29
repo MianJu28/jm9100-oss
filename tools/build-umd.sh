@@ -3,15 +3,16 @@
 # build-umd.sh —— 增量编译 mwv207 UMD（宿主 = Mesa 24.1.2 源码树）
 #
 # 用法:
-#   tools/build-umd.sh            # 编译（默认；= mesa-host.sh check + ninja×2）
+#   tools/build-umd.sh            # 编译（默认）= 自动准备宿主 + check + ninja
 #   tools/build-umd.sh check      # 只校验宿主链接与源码标记
 #   tools/build-umd.sh relink     # 只修复宿主树里的软链（= mesa-host.sh link）
 #   tools/build-umd.sh sim        # 把构建产物装配成 /tmp/mwv207-sim
 #
-# 上游宿主不归本脚本管: 宿主在哪、软链对不对、构建目录在哪，统一由
-# tools/mesa-host.sh 解析（顺序: MESA_HOST → tools/mesa-host.conf →
-# mesa-host/mesa-24.1.2 → ref/oh-mesa/...）。要彻底离开 ref/:
-#   tools/mesa-host.sh adopt --from ref/oh-mesa/User_source_code/mesa-24.1.2
+# 宿主在哪、软链对不对、构建目录在哪、缺了怎么建，全部由 tools/mesa-host.sh
+# 负责；build 会先调它的 bootstrap：没有独立宿主就 adopt（源: MESA_HOST →
+# 旧位置 ref/oh-mesa/...），缺构建树就 meson setup，然后才 ninja。已经有
+# mesa-host/ 宿主时这两步是空操作（只 stat 几个路径），日常增量编译不受影响。
+# 想禁掉自动 adopt: MH_NO_BOOTSTRAP=1 tools/build-umd.sh build
 #
 # 环境变量: SIM_DIR（sim 输出目录，默认 /tmp/mwv207-sim）
 # =============================================================================
@@ -26,7 +27,6 @@ die() { echo "错误: $*" >&2; exit 1; }
 info() { echo "[ OK ] $*"; }
 
 [ -d "$OURS/drivers/mwv207" ] || die "找不到源码: $OURS/drivers/mwv207"
-BUILD="$(mh_build)"
 
 # 原先这里的 relink / verify_links / verify_va_frontend_clean 已搬进
 # tools/mesa-host.sh —— 本脚本不再直接改上游树，只调用它。
@@ -36,13 +36,19 @@ case "$cmd" in
    relink)  "$W/tools/mesa-host.sh" link ;;
    check)   "$W/tools/mesa-host.sh" check ;;
    build)
-      "$W/tools/mesa-host.sh" check
-      [ -d "$BUILD" ] || die "构建目录不存在: $BUILD（meson setup 见 tools/mesa-host.sh status 的提示）"
+      # adopt → setup → ninja 一条龙：冷机器/新 clone 上直接跑这一条就能出产物，
+      # 已有独立宿主时 adopt/setup 都是空操作。
+      mh_bootstrap
+      BUILD="$(mh_build)"
+      mh_link
+      mh_check
       # ninja 要跑两遍: build.ninja 里 git_sha1.h 是"每次构建都可能重新生成"的
       # 自定义命令（版本戳），ninja 1.12 在这条边上会跑完它就返回 0 —— 后面真正
       # 该重编的边一条都不跑，改动静默失联（曾被坑过，以为驱动没生效）。
       ninja -C "$BUILD" || die "ninja 失败"
       ninja -C "$BUILD" || die "ninja 失败（第二遍）"
+      # glvnd 树提供 libEGL_jm.so.0.0.0（make-payload 要用），一起增量编
+      ninja -C "$(mh_glvnd_build)" || die "ninja 失败（glvnd 树）"
       info "产物: $BUILD/src/gallium/targets/dri/libmwv207_dri.so"
       ;;
    sim)
@@ -55,6 +61,7 @@ case "$cmd" in
       #   DRI driver not from this Mesa build ('X' vs 'Y')
       # 而回退到软件渲染。把**所有**库都从同一棵构建树装配进一个目录、
       # 用 LD_LIBRARY_PATH 一起覆盖，戳就自洽了。
+      BUILD="$(mh_build)"
       SIM=${SIM_DIR:-/tmp/mwv207-sim}
       [ -f "$BUILD/src/gallium/targets/dri/libmwv207_dri.so" ] || die "还没构建: $BUILD（先跑 build）"
       rm -rf "$SIM"; mkdir -p "$SIM"

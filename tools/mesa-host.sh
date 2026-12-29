@@ -204,12 +204,13 @@ PY
 
 # 在 mesa-host/ 下立一份独立宿主：拷源码（含 .git，版本戳要用），不拷 build-*/
 mh_adopt() {
-   local from="" dst="$_MH_DEFAULT" no_git=0 src_build
+   local from="" dst="$_MH_DEFAULT" no_git=0 src_build quiet=0
    while [ $# -gt 0 ]; do
       case "$1" in
          --from) [ $# -ge 2 ] || mh_die "--from 需要参数"; from=$2; shift 2 ;;
          --from=*) from=${1#--from=}; shift ;;
          --no-git) no_git=1; shift ;;
+         --quiet|-q) quiet=1; shift ;;
          *) mh_die "adopt: 未知参数 $1" ;;
       esac
    done
@@ -223,7 +224,7 @@ mh_adopt() {
    else
       local excl=(--exclude 'build-*')
       [ "$no_git" = 1 ] && excl+=(--exclude '.git/')
-      mh_warn "复制源码到 $dst（排除 build-*，.git $([ "$no_git" = 1 ] && echo 排除 || echo 保留)）"
+      [ "$quiet" = 1 ] || mh_warn "复制源码到 $dst（排除 build-*，.git $([ "$no_git" = 1 ] && echo 排除 || echo 保留)）"
       mkdir -p "$dst"
       if command -v rsync >/dev/null 2>&1; then
          rsync -a "${excl[@]}" "$from/" "$dst/"
@@ -246,7 +247,7 @@ mh_adopt() {
       fi
    done
 
-   cat <<EOF
+   [ "$quiet" = 1 ] || cat <<EOF
 
 下一步（一次，全量重编约 30–60 分钟）：
   tools/mesa-host.sh setup
@@ -257,14 +258,40 @@ mh_adopt() {
 EOF
 }
 
+# build 入口用：没有独立宿主就从 MESA_HOST / 旧位置 adopt，缺构建树就 setup。
+# 已经有 mesa-host/ 时是纯空操作（只 stat 几个路径），不会拖慢日常增量编译。
+# MH_NO_BOOTSTRAP=1 可禁用自动 adopt（CI 里想显式控制时用）。
+mh_bootstrap() {
+   if [ "${MH_NO_BOOTSTRAP:-0}" = "1" ]; then
+      mh_host >/dev/null
+   elif [ -f "$_MH_DEFAULT/meson.build" ]; then
+      : # 已是独立宿主
+   else
+      local src=""
+      if [ -n "${MESA_HOST:-}" ]; then
+         src="$(mh_abs "$MESA_HOST")"
+         [ -f "$src/meson.build" ] || mh_die "MESA_HOST 不是 Mesa 源码树：$src"
+      fi
+      if [ -z "$src" ] && [ -f "$_MH_LEGACY/meson.build" ]; then
+         src="$_MH_LEGACY"
+      fi
+      [ -n "$src" ] || mh_die "没有可用的 Mesa 24.1.2 宿主树：设 MESA_HOST=<树>、写 tools/mesa-host.conf，或把树放到 mesa-host/mesa-24.1.2"
+      mh_adopt --from "$src" --quiet
+      # 刚 adopt 出来就必须钉住它：否则 MESA_HOST 还指着旧树，mh_setup 会把
+      # 构建树配到旧树里（实测踩过：产物落在 ref/oh-mesa，mesa-host/ 里只有源码）
+      export MESA_HOST="$_MH_DEFAULT"
+   fi
+   mh_setup
+}
+
 mh_setup() {
    local host base full glvnd args
    host=$(mh_host)
    base="$(dirname "$host")"
    full=$(mh_build)
    glvnd=$(mh_glvnd_build)
-   if [ -d "$full/build.ninja" ] || [ -d "$full" ]; then
-      mh_info "构建树已存在：$full"
+   if [ -d "$full" ]; then
+      : # 已配置，静默
    else
       args="$base/meson-args.txt"
       [ -f "$args" ] || mh_die "缺 $args（先跑 adopt）"
@@ -274,7 +301,7 @@ mh_setup() {
    fi
    args="$base/meson-args-glvnd.txt"
    if [ -d "$glvnd" ]; then
-      mh_info "glvnd 构建树已存在：$glvnd"
+      : # 已配置，静默
    elif [ -f "$args" ]; then
       mh_info "meson setup $glvnd"
       # shellcheck disable=SC2046
@@ -296,6 +323,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       check)  mh_link; mh_check ;;
       adopt)  mh_adopt "$@" ;;
       setup)  mh_setup ;;
+      bootstrap) mh_bootstrap ;;
       -h|--help|help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
       *) mh_die "未知子命令: $cmd（试 --help）" ;;
    esac

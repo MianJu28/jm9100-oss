@@ -39,12 +39,14 @@ ninja -C mesa-host/mesa-24.1.2/build-full && ninja -C mesa-host/mesa-24.1.2/buil
 ## 构建
 
 ```bash
-# 1) 校验宿主链接与源码标记（宿主被重新克隆/覆盖时，relink 会重建软链）
+# 1) 一条命令：准备宿主 + 校验 + 编译
+#    没有独立宿主会先 adopt（源 MESA_HOST → 旧位置 ref/oh-mesa）并 meson setup，
+#    已经有 mesa-host/ 时这些步骤是空操作，只跑 ninja。
+./tools/build-umd.sh               # = bootstrap + check + ninja（build-full 两遍 + glvnd）
+
+# 只想看链接/源码标记（不编译）：
 ./tools/build-umd.sh check
 ./tools/build-umd.sh relink        # 仅在链接丢失时
-
-# 2) 增量编译（构建目录 = tools/mesa-host.sh build 打印的路径）
-./tools/build-umd.sh               # = ninja -C <宿主>/build-full（跑两遍）
 
 # 3) 出载荷并部署
 ./tools/make-payload.sh -v <版本>
