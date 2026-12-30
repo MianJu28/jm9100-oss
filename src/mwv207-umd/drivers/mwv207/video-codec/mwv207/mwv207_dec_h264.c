@@ -1387,19 +1387,31 @@ dec_avc_calc_sur_offset(struct mwv207_video_decoder *decoder,
    buf->tiled_pic_size = pic_buff_size;
 }
 
-static int
+static bool
 dec_ensure_surface_res(struct mwv207_video_decoder *decoder,
                        struct mwv207_h264_picture_desc *pic_param,
                        struct pipe_video_buffer *target)
 {
-   struct mwv207_video_buffer *buf;
-   buf = (struct mwv207_video_buffer *)target;
+   struct mwv207_video_buffer *buf = (struct mwv207_video_buffer *)target;
 
-   if (!buf->res) {
-      mwv207_video_buffer_alloc_buffer(
-         decoder->base.context, buf, buf->tiled_pic_size, PIPE_USAGE_STAGING);
+   if (!buf)
+      return false;
+   /* VA surfaces carry resources[], not the staging-only buf->res.  We no
+    * longer dereference buf->res->bo in the H264 register setup; only a
+    * missing plane resource is fatal for this frame. */
+   if (!buf->resources[0] || !mwv207_resource(buf->resources[0])->bo) {
+      MWV207_LOG(MWV207_LEVEL_ERROR, "h264: target has no Y resource\n");
+      return false;
    }
-   return 0;
+   if (!buf->res) {
+      if (!mwv207_video_buffer_alloc_buffer(
+             decoder->base.context, buf, buf->tiled_pic_size,
+             PIPE_USAGE_STAGING)) {
+         MWV207_LOG(MWV207_LEVEL_WARNING,
+                    "h264: staging res allocation failed, continuing\n");
+      }
+   }
+   return true;
 }
 
 static void
@@ -1874,17 +1886,20 @@ dec_h264_set_cur_out_buffer_info(struct mwv207_video_decoder *decoder,
    }
 
    buf = (struct mwv207_video_buffer *)target;
+   if (!buf || !buf->resources[0] ||
+       !mwv207_resource(buf->resources[0])->bo)
+      return;
    buf_res_y = mwv207_resource(buf->resources[0]); 
-   buf_res_uv = mwv207_resource(buf->resources[1]); 
+   buf_res_uv = buf->resources[1] ? mwv207_resource(buf->resources[1]) : NULL;
 
    reg_buf->set_addr_reg_hi(reg_buf,
                             JMDEC_DEC_OUT_BASE_MSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             0,
                             MWV207_BO_ACC_FLAG_WRITE);
    reg_buf->set_addr_reg(reg_buf,
                          JMDEC_DEC_OUT_BASE_LSB,
-                         buf->res->bo,
+                         buf_res_y->bo,
                          0,
                          MWV207_BO_ACC_FLAG_WRITE);
 
@@ -1905,27 +1920,27 @@ dec_h264_set_cur_out_buffer_info(struct mwv207_video_decoder *decoder,
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                JMDEC_DEC_OUT_CBASE_MSB,
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.chroma_base_offset,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             JMDEC_DEC_OUT_CBASE_LSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.chroma_base_offset,
                             MWV207_BO_ACC_FLAG_WRITE);
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                JMDEC_DIR_MV_BASE_MSB,
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.dir_mv_offset,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             JMDEC_DIR_MV_BASE_LSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.dir_mv_offset,
                             MWV207_BO_ACC_FLAG_WRITE);
 
-      if (dec->dec_param.use_video_compressor) {
+      if (dec->dec_param.use_video_compressor && buf_res_y && buf_res_uv) {
 
          reg_buf->set_addr_reg_hi(reg_buf,
                                   JMDEC_DEC_OUT_TYBASE_MSB,
@@ -1998,25 +2013,30 @@ dec_h264_set_ref_buffer_info(struct mwv207_video_decoder *decoder,
       long_termflags = long_termflags << 1 | long_term_tmp;
       valid_flags = valid_flags << 1 | valid_tmp;
 
-      if (valid_tmp) {
-         buf_res_y = mwv207_resource(buf->resources[0]); 
+      buf_res_y = NULL;
+      buf_res_vu = NULL;
+      if (buf && buf->resources[0])
+         buf_res_y = mwv207_resource(buf->resources[0]);
+      if (buf && buf->resources[1])
+         buf_res_vu = mwv207_resource(buf->resources[1]);
 
+      if (valid_tmp && buf_res_y && buf_res_y->bo) {
          reg_buf->set_addr_reg_hi(reg_buf,
                                   ref_base_msb[i],
-                                  buf->res->bo,
+                                  buf_res_y->bo,
                                   0,
                                   MWV207_BO_ACC_FLAG_WRITE);
          reg_buf->set_addr_reg(
-            reg_buf, ref_base[i], buf->res->bo, 0, MWV207_BO_ACC_FLAG_WRITE);
+            reg_buf, ref_base[i], buf_res_y->bo, 0, MWV207_BO_ACC_FLAG_WRITE);
 
          reg_buf->set_addr_reg_hi(reg_buf,
                                   ref_dbase_msb[i],
-                                  buf->res->bo,
+                                  buf_res_y->bo,
                                   buf->mwv207_offset_info.dir_mv_offset,
                                   MWV207_BO_ACC_FLAG_WRITE);
          reg_buf->set_addr_reg(reg_buf,
                                ref_dbase[i],
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.dir_mv_offset,
                                MWV207_BO_ACC_FLAG_WRITE);
 
@@ -2024,12 +2044,12 @@ dec_h264_set_ref_buffer_info(struct mwv207_video_decoder *decoder,
 
          reg_buf->set_addr_reg_hi(reg_buf,
                                   ref_cbase_msb[i],
-                                  buf->res->bo,
+                                  buf_res_y->bo,
                                   buf->mwv207_offset_info.chroma_base_offset,
                                   MWV207_BO_ACC_FLAG_WRITE);
          reg_buf->set_addr_reg(reg_buf,
                                ref_cbase[i],
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.chroma_base_offset,
                                MWV207_BO_ACC_FLAG_WRITE);
       }
@@ -2038,7 +2058,7 @@ dec_h264_set_ref_buffer_info(struct mwv207_video_decoder *decoder,
       
       
 
-      if (dec->dec_param.use_video_compressor) {
+      if (dec->dec_param.use_video_compressor && buf_res_y && buf_res_vu) {
 
          reg_buf->set_addr_reg_hi(reg_buf,
                                   ref_tybase_msb[i],
@@ -2360,7 +2380,12 @@ mwv207_dec_h264_set_regs(struct mwv207_video_decoder *decoder,
 
    dec_avc_calc_sur_offset(decoder, pic_param, target);
 
-   dec_ensure_surface_res(decoder, pic_param, target);
+   if (!dec_ensure_surface_res(decoder, pic_param, target)) {
+      reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+      decoder->frame_skipped = true;
+      reg_buf->bos_clear(reg_buf);
+      return;
+   }
 
    dec_h264_set_cur_out_buffer_info(decoder, pic_param, target);
 

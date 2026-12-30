@@ -206,7 +206,7 @@ struct mwv207_video_buffer *
 mwv207_video_buffer_create_2(struct pipe_context *pipe,
                             unsigned size,
                             unsigned usage);
-void mwv207_video_buffer_alloc_buffer(struct pipe_context *pipe,
+bool mwv207_video_buffer_alloc_buffer(struct pipe_context *pipe,
                                      struct mwv207_video_buffer *buffer,
                                      unsigned size,
                                      unsigned usage);

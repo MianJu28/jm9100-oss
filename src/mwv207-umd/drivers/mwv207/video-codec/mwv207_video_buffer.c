@@ -559,15 +559,19 @@ mwv207_pipe_video_buffer_create(struct pipe_context *pipe,
    templ.bind |= PIPE_BIND_LINEAR;
    struct pipe_video_buffer *buffer = mwv207_video_buffer_create(pipe, &templ);
    struct mwv207_video_buffer *buf = (struct mwv207_video_buffer *)buffer;
-   MWV207_LOG(MWV207_LEVEL_DEBUG,
-             "buffer addr :%p ,buffer_format : %d  y bo handle :%d ,nv "
-             "handle :%d , width :%d , height : %d\n",
-             buffer,
-             templat->buffer_format,
-             mwv207_resource(buf->resources[0])->bo->handle,
-             mwv207_resource(buf->resources[1])->bo->handle,
-             buffer->width,
-             buffer->height);
+   if (buf && buf->resources[0] && buf->resources[1]) {
+      struct mwv207_resource *y = mwv207_resource(buf->resources[0]);
+      struct mwv207_resource *uv = mwv207_resource(buf->resources[1]);
+      MWV207_LOG(MWV207_LEVEL_DEBUG,
+                "buffer addr :%p ,buffer_format : %d  y bo handle :%d ,nv "
+                "handle :%d , width :%d , height : %d\n",
+                buffer,
+                templat->buffer_format,
+                y->bo ? y->bo->handle : -1,
+                uv->bo ? uv->bo->handle : -1,
+                buffer->width,
+                buffer->height);
+   }
    return buffer;
 }
 
@@ -581,6 +585,8 @@ mwv207_video_buffer_create_2(struct pipe_context *pipe,
    struct mwv207_video_buffer *buffer;
 
    buffer = CALLOC_STRUCT(mwv207_video_buffer);
+   if (!buffer)
+      return NULL;
 
    buffer->usage = usage;
 
@@ -590,26 +596,54 @@ mwv207_video_buffer_create_2(struct pipe_context *pipe,
     */
    buffer->res = (struct mwv207_resource *)pipe_buffer_create(
       pipe->screen, PIPE_BIND_SHARED, usage, size);
+   if (!buffer->res || !buffer->res->bo) {
+      MWV207_LOG(MWV207_LEVEL_ERROR,
+                 "video buffer: create_2 failed (%u bytes)\n", size);
+      pipe_resource_reference((struct pipe_resource **)&buffer->res, NULL);
+      FREE(buffer);
+      return NULL;
+   }
 
    buffer->virtual_addr =
       jmpgu_screen->ws->bo_map(jmpgu_screen->ws, buffer->res->bo);
+   if (!buffer->virtual_addr) {
+      MWV207_LOG(MWV207_LEVEL_ERROR, "video buffer: create_2 map failed\n");
+      pipe_resource_reference((struct pipe_resource **)&buffer->res, NULL);
+      FREE(buffer);
+      return NULL;
+   }
    return buffer;
 }
 
-void
+bool
 mwv207_video_buffer_alloc_buffer(struct pipe_context *pipe,
                                 struct mwv207_video_buffer *buffer,
                                 unsigned size,
                                 unsigned usage)
 {
    struct mwv207_screen *jmpgu_screen = mwv207_screen(pipe->screen);
+   if (!buffer)
+      return false;
    if (!buffer->res) {
       buffer->usage = usage;
       buffer->res = (struct mwv207_resource *)pipe_buffer_create(
          pipe->screen, PIPE_BIND_SHARED, usage, size);
+      if (!buffer->res || !buffer->res->bo) {
+         MWV207_LOG(MWV207_LEVEL_ERROR,
+                    "video buffer: alloc_buffer failed (%u bytes)\n", size);
+         pipe_resource_reference((struct pipe_resource **)&buffer->res, NULL);
+         return false;
+      }
       buffer->virtual_addr =
          jmpgu_screen->ws->bo_map(jmpgu_screen->ws, buffer->res->bo);
+      if (!buffer->virtual_addr) {
+         MWV207_LOG(MWV207_LEVEL_ERROR,
+                    "video buffer: alloc_buffer map failed\n");
+         pipe_resource_reference((struct pipe_resource **)&buffer->res, NULL);
+         return false;
+      }
    }
+   return true;
 }
 
 void

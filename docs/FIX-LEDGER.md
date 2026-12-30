@@ -1,6 +1,6 @@
 # FIX 台账（我们带进 vendor 代码的改动登记）
 
-共 **143** 处 `FIX(jm9100-oss)` 标记。ID 由「相对路径+正文」哈希得出，行号漂移不改 ID。
+共 **144** 处 `FIX(jm9100-oss)` 标记。ID 由「相对路径+正文」哈希得出，行号漂移不改 ID。
 
 ## 按模块
 
@@ -10,15 +10,15 @@
 | `umd/video-codec` | 25 |
 | `kmd` | 24 |
 | `umd/nir` | 16 |
-| `umd/winsys` | 13 |
-| `tools/build-umd.sh` | 3 |
+| `umd/winsys` | 14 |
+| `tools/mesa-host.sh` | 3 |
 | `tools/fix-ledger.py` | 1 |
 
 ## 按类别
 
 | 类别 | 处数 |
 |---|---:|
-| memory | 41 |
+| memory | 42 |
 | other | 31 |
 | hang | 19 |
 | format | 19 |
@@ -136,8 +136,8 @@
 | `FIX-0e35b31d` | umd/nir | `src/mwv207-umd/drivers/mwv207/nir/mwv207_ra.c:822` | memory | : 原循环无上限且循环体只释放 c->g/c->live_map —— 不重建就再次进入 mwv207_ra() 会 use-after-free; 若 spilling 永不收敛 (mwv207_spill_reg() 找不到候选时 assert(false), release 下是 __builtin_unreachable()) 则死循环冻结应用。加上限, 失败时明确报错退出。 |
 | `FIX-6a3446ca` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/common/mwv207_video_cs.c:120` | sync | : 必须初始化为 -1。submit 失败时 cmdbuf_commit() 不再写 *out_fence_fd（见 mwv207_drm_cs.c 的 O4 修复）， 未初始化的话下面 fence_create() 会拿一个栈上垃圾 fd 去 sync_wait()。 |
 | `FIX-0cae65b2` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/common/mwv207_video_cs.c:129` | sync | : O5 —— submit 失败时 cmdbuf_commit() 保持 *out_fence_fd == -1（见 mwv207_drm_cs.c 的 O4/O5 修复），此时 fence_create(-1) 会造出一个"永远就绪"的 fence，应用据此跳过等待， 把失败伪装成完成。fd<0 时不创建 fence，让上层把这次提交当失败。 |
-| `FIX-42b266ee` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_h264.c:2083` | codec | : 此处原有一句 `set_reg(reg_buf, JMDEC_BITPLANE1_E, 0);`。 查原厂 mwv207_video_dec_8170table.h 的 {word,width,shift} 表：word 7 上 bit31/30/29 两个名字共用 —— BITPLANE0/1/2 与 CABAC/BLACKWHITE/ DIR_8X8_INFER 逐位同名同址（第 137/139/143 与 147/148/149 项）。这不是 抄错，而是寄存器按 c |
-| `FIX-8267116d` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_hevc.c:1060` | memory | : 原代码把 pic_height 取成 bit_depth_chroma_minus8 （0 或 2），于是 height64 = 0（8bit）或 64（10bit），tile 专用的 filter/BSD/SAO RAM 全部按错误高度分配与偏移。720p + 2 tile 列时 三块 RAM 合计 3840 B 恰好落在一个 4 KB 页内，所以此前实测无差异； tile 列数或高度再大就会写到 BO 之外。这里改用真实的帧高 （SPS 的 pic_height_in |
+| `FIX-42b266ee` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_h264.c:2103` | codec | : 此处原有一句 `set_reg(reg_buf, JMDEC_BITPLANE1_E, 0);`。 查原厂 mwv207_video_dec_8170table.h 的 {word,width,shift} 表：word 7 上 bit31/30/29 两个名字共用 —— BITPLANE0/1/2 与 CABAC/BLACKWHITE/ DIR_8X8_INFER 逐位同名同址（第 137/139/143 与 147/148/149 项）。这不是 抄错，而是寄存器按 c |
+| `FIX-8267116d` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_hevc.c:1084` | memory | : 原代码把 pic_height 取成 bit_depth_chroma_minus8 （0 或 2），于是 height64 = 0（8bit）或 64（10bit），tile 专用的 filter/BSD/SAO RAM 全部按错误高度分配与偏移。720p + 2 tile 列时 三块 RAM 合计 3840 B 恰好落在一个 4 KB 页内，所以此前实测无差异； tile 列数或高度再大就会写到 BO 之外。这里改用真实的帧高 （SPS 的 pic_height_in |
 | `FIX-b68344c9` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_jpeg.c:277` | format | : 码流补零 —— 让宽度不是 128 像素粒度的 JPEG 真正走硬解。 MWV207 的 JPEG 核按 PIC_MB_WIDTH=（128 像素为单位）的列数扫码流，也就是 每行 ceil(w/128)*8 个 MCU；而 JPEG 码流里只有 ceil(w/16) 列。缺的列在 **每行末尾**，硬件于是把下一行的数据当成上一行剩下的 MCU 吃掉 —— 表现 就是“第一行正确、之后整体斜移”（实测 320/448/160 全是这种形态）。 对策：把熵编码段（ECS） |
 | `FIX-084f1f0e` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_jpeg.c:763` | hang | : 必须和 H.264/HEVC/VP9 一样先铺 common config。 其中 JMDEC_DEC_CLK_GATE_E = DEC_X170_INTERNAL_CLOCK_GATING(=1) 是 解码器内部时钟门控的开关；JPEG 原来漏了这一步，reset 留下的 CLK_GATE_E = 0 一直生效，DEC_E 一拉高就报 STRM_CORRUPTED。 |
 | `FIX-3c9989d1` | umd/video-codec | `src/mwv207-umd/drivers/mwv207/video-codec/mwv207/mwv207_dec_jpeg.c:826` | format | : 解码器内部按 ceil(w/128)*128 行进（PIC_MB_WIDTH 的 单位是 128 像素），PPU 若按 w 取输入行宽，行推进就和解码器不一致： 第一行对、之后整体斜移。MWV207_JPEG_PPINPAD 可现场 A/B： 未设/0 -> 老行为（IN_WIDTH = w） 1 -> IN_WIDTH = ceil(w/128)*128 N -> IN_WIDTH = N（手工试别的值） |
@@ -164,15 +164,16 @@
 | `FIX-1afcedad` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:264` | hang | : pb_buffer_lean::alignment_log2 从来没被填过(CALLOC 后为 0, 即"对齐=1")。pb_cache_reclaim_buffer() 里 pb_cache_is_buffer_compat() 用 pb_check_alignment(0x1000, 1<<alignment_log2) 判定, 于是缓存里每一个 1MB BO 都被判为"不兼容", 永远不会被复用, 到期即销毁 —— 这正是 实测 reuse=0 / destroy≈ |
 | `FIX-da2063bc` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:354` | memory | : W7 —— GEM_MMAP 失败必须返回 NULL。 原来只 printf 然后继续用 args.out.offset；该 ioctl 失败时这个字段 没有被内核写过（这里 memset 过所以是 0），等于拿 offset 0 去 mmap， 映射到的不是本 BO —— 后续读写会破坏相邻显存，而且完全没有报错。 |
 | `FIX-17548272` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:371` | memory | : O2 —— 返回值语义必须与上面的缓存分支一致。 全函数以 bo->logical（= ptr + bo->offset）作为"该 BO 的 CPU 地址"的 唯一语义, 而这里却返回未加偏移的 ptr。一旦 slab 子分配被启用 (bo->offset != 0), 同一 BO 首次映射与后续命中缓存会返回两个不同地址, 调用方按 bo->offset 之外的口径写入就会写到相邻 BO 上。 当前 MWV207_FLAG_SUBALLOC 从未写入 pipe_reso |
-| `FIX-808ab4a0` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:468` | memory | : W6 —— CALLOC 之后必须判空再解引用。 原代码直接 pb_cache_init_entry(&bo->u.real.cache_entry, ...)， 分配失败时立刻写空指针；而本函数（外部 handle 导入路径）的其它 出错分支都是 goto unlock 返回 bo（此时 bo 为 NULL），调用方已有 NULL 处理，所以这里同样走 unlock 即可。 |
-| `FIX-2a8a2546` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:645` | submit | : 缓存预算 2MB -> 32MB。1MB 的上传 BO 要能被复用得先留在 缓存里, 2MB 预算只够一两块, 等于没有复用。 |
-| `FIX-6e1e3cd0` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:647` | hang | : 上传环(stream_uploader)每 ~5ms 换一个 1MB 缓冲， 原来 usecs_before_reuse=500000(0.5s) 意味着退役缓冲要躺 0.5s 才可复用， 而 32MB 缓存只够压 160ms 的新申请 —— 于是每次都超时淘汰、重新 GEM_CREATE， 实测 196 个 1MB BO/秒的纯churn。降到 50ms 并放大缓存到 64MB 后, 退役缓冲能在被淘汰前达到复用时限 -> pb_cache 命中, churn 归零。  |
+| `FIX-410733df` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:422` | memory | : A BO that was exported via bo_get_handle() stays in bo_export_table even after its last owner dropped it into pb_cache with reference.count == 0. The old bo_from_handle() hit path blindly did p_atomic_inc(count) 0->1 while pb_cache still  |
+| `FIX-808ab4a0` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:497` | memory | : W6 —— CALLOC 之后必须判空再解引用。 原代码直接 pb_cache_init_entry(&bo->u.real.cache_entry, ...)， 分配失败时立刻写空指针；而本函数（外部 handle 导入路径）的其它 出错分支都是 goto unlock 返回 bo（此时 bo 为 NULL），调用方已有 NULL 处理，所以这里同样走 unlock 即可。 |
+| `FIX-2a8a2546` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:686` | submit | : 缓存预算 2MB -> 32MB。1MB 的上传 BO 要能被复用得先留在 缓存里, 2MB 预算只够一两块, 等于没有复用。 |
+| `FIX-6e1e3cd0` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_bo.c:688` | hang | : 上传环(stream_uploader)每 ~5ms 换一个 1MB 缓冲， 原来 usecs_before_reuse=500000(0.5s) 意味着退役缓冲要躺 0.5s 才可复用， 而 32MB 缓存只够压 160ms 的新申请 —— 于是每次都超时淘汰、重新 GEM_CREATE， 实测 196 个 1MB BO/秒的纯churn。降到 50ms 并放大缓存到 64MB 后, 退役缓冲能在被淘汰前达到复用时限 -> pb_cache 命中, churn 归零。  |
 | `FIX-90cd05c8` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_cs.c:127` | quirk | : W12 —— 四处分配都要判空，并把原来的 assert(cmd->buf) 换成显式错误返回。release 构建会定义 NDEBUG， assert 被整个编译掉，届时分配失败会一路带到 GPU 提交阶段才炸， 现场完全看不出是内存不足。调用方（mwv207_create_cmd）已 assert 返回值非空，故这里返回 NULL 即可。 |
 | `FIX-b5e601ac` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_cs.c:287` | sync | : O3 —— 每个 0x100 字节槽里只有前 src_dat->size 字节 是有效数据（sizeof(struct mwv207_texture_config) = 156 = 0x9C）， 而 dest_dat->size 恒按 0x100 步进，于是每槽尾部约 100 字节保持 未初始化；KMD 会把整个 dat BO 逐字节拷进内核并交给硬件 （mwv207_submit.c 的 copy_from_user 路径），造成 GPU 可见的 未初始化堆内容。先把整 |
 | `FIX-f9f0fd4a` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_cs.c:448` | hang | : O4 —— 原来的 -EBUSY 重试是没有上限的 busy-loop， 内核一旦因为队列满而长期返回 -EBUSY（例如上一个 job 卡住），这里就 永远转下去，用户态表现为 firefox/游戏直接冻住且无法 Ctrl-C。 另外每次重试都会让 KMD 重新走一遍 submit 路径；如果内核已经 fd_install 过 fence_fd 才失败，重试会把它覆盖掉 → fd 泄漏。 改成有上限（约 2 秒）并直接放弃，同时把错误上报给调用方。 |
 | `FIX-17f172fd` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_cs.c:463` | sync | : O5 —— 失败时让 *out_fence_fd 保持 -1（见 O4 修复： 只有 !err 才写它），调用方 fence_create(-1) 会拿到一个"永远就绪"的 fence，应用据此跳过等待，等于把失败伪装成完成。现在调用方 (video_cs.c) 已改为对 fd<0 不创建 fence。 |
 | `FIX-8e5c8ed7` | umd/winsys | `src/mwv207-umd/winsys/mwv207/drm/mwv207_drm_winsys.c:140` | submit | : 恢复 GBM/Wayland 平台。 我们这 6 个私有 ioctl（0x0..0x5 号 drmCommand）在 KMD 里声明成 DRM_AUTH \| DRM_RENDER_ALLOW（src/kernel-6.6/mwv207_drv.c）， drm_ioctl_permit() 只放行"已认证的 card 客户端或 render 客户端"。 X11/EGL 桌面走 DRI3 拿到的是 renderD128，天然放行； 而 GBM 平台（egl_dri2 的 pl |
-| `FIX-da6e66d7` | tools/build-umd.sh | `tools/build-umd.sh:30` | other | ' "$dst"; then |
-| `FIX-f1b0ef96` | tools/build-umd.sh | `tools/build-umd.sh:51` | other | ' "$MESA/src/gallium/drivers/mwv207" 2>/dev/null \| wc -l) |
-| `FIX-c5b43d30` | tools/build-umd.sh | `tools/build-umd.sh:52` | other | 标记，源码可能不是我们的" |
 | `FIX-8db5c3a8` | tools/fix-ledger.py | `tools/fix-ledger.py:124` | other | ` 标记。ID 由「相对路径+正文」哈希得出，行号漂移不改 ID。", |
+| `FIX-7cb7b61e` | tools/mesa-host.sh | `tools/mesa-host.sh:114` | other | ' "$dst"; then |
+| `FIX-f686d560` | tools/mesa-host.sh | `tools/mesa-host.sh:137` | other | ' "$host/src/gallium/drivers/mwv207" 2>/dev/null \| wc -l) |
+| `FIX-9663a988` | tools/mesa-host.sh | `tools/mesa-host.sh:138` | other | 标记，源码可能不是我们的" |

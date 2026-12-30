@@ -419,6 +419,37 @@ mwv207_drm_bo_get_handle(struct mwv207_winsys *ws,
    return 0;
 }
 
+/* FIX(jm9100-oss): A BO that was exported via bo_get_handle() stays in
+ * bo_export_table even after its last owner dropped it into pb_cache with
+ * reference.count == 0.  The old bo_from_handle() hit path blindly did
+ * p_atomic_inc(count) 0->1 while pb_cache still owned the entry, so cache
+ * eviction could GEM_CLOSE/FREE the BO underneath the live EGLImage, whose
+ * later pipe_resource_destroy() then hit pipe_reference_described's
+ * assert(count != -1) and aborted Firefox on Douyin video teardown.
+ * Detach a cached BO from pb_cache (under its mutex), wait for GPU idle, and
+ * only then take the reference. */
+static bool
+mwv207_bo_detach_cache(struct mwv207_winsys *ws, struct mwv207_bo *bo)
+{
+   struct pb_cache_entry *entry = &bo->u.real.cache_entry;
+   bool detached = false;
+
+   simple_mtx_lock(&ws->bo_cache.mutex);
+   if (list_is_linked(&entry->head)) {
+      list_del(&entry->head);
+      --ws->bo_cache.num_buffers;
+      ws->bo_cache.cache_size -= bo->base.base.size;
+      detached = true;
+   }
+   simple_mtx_unlock(&ws->bo_cache.mutex);
+
+   if (detached && !mwv207_drm_bo_wait(bo->ws, bo, OS_TIMEOUT_INFINITE)) {
+      fprintf(stderr, "mwv207: bo_from_handle cache detach wait failed\n");
+      return false;
+   }
+   return true;
+}
+
 static struct mwv207_bo *
 mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
                           struct winsys_handle *whandle,
@@ -436,9 +467,8 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
 
       bo = util_hash_table_get(ws->bo_name_table, &name);
       if(bo) {
-
          p_atomic_inc(&bo->base.base.reference.count);
-         goto unlock;
+         goto unlock_detach;
       }
 
       args.name = name;
@@ -459,9 +489,8 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
 
    bo = util_hash_table_get(ws->bo_export_table, &handle);
    if(bo) {
-
       p_atomic_inc(&bo->base.base.reference.count);
-      goto unlock;
+      goto unlock_detach;
    }
 
    bo = CALLOC_STRUCT(mwv207_bo);
@@ -494,8 +523,20 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
 
 unlock:
    simple_mtx_unlock(&ws->bo_export_table_lock);
+   goto out;
 
-   if(unlikely(ws->debug & 0x4))
+unlock_detach:
+   /* Drop bo_export_table_lock BEFORE taking bo_cache.mutex: pb_cache_add_buffer
+    * holds bo_cache.mutex while calling destroy_buffer(), which takes
+    * bo_export_table_lock.  Taking them in the opposite order deadlocks. */
+   simple_mtx_unlock(&ws->bo_export_table_lock);
+   if (!mwv207_bo_detach_cache(ws, bo)) {
+      p_atomic_dec(&bo->base.base.reference.count);
+      bo = NULL;
+   }
+
+out:
+   if (unlikely(ws->debug & 0x4) && bo)
       printf("%s bo handle %u type %u result : %u\n", __FUNCTION__, bo->handle, whandle->type, whandle->handle);
 
    return bo;

@@ -276,7 +276,7 @@ static const uint32_t ref_poc_regs[16] = {JMDEC_CUR_POC_00,
                                      JMDEC_CUR_POC_14,
                                      JMDEC_CUR_POC_15};
 
-static void
+static bool
 dec_hevc_calc_sur_offset(struct mwv207_video_decoder *decoder,
                          struct mwv207_h265_picture_desc *pic_param,
                          struct pipe_video_buffer *target)
@@ -286,6 +286,11 @@ dec_hevc_calc_sur_offset(struct mwv207_video_decoder *decoder,
    struct mwv207_video_buffer *buf;
 
    buf = (struct mwv207_video_buffer *)target;
+   if (!buf || !buf->resources[0] ||
+       !mwv207_resource(buf->resources[0])->bo) {
+      MWV207_LOG(MWV207_LEVEL_ERROR, "hevc: target has no Y resource\n");
+      return false;
+   }
 
    uint8_t ctb_size =
       (1 << (pic_param->pps.sps.log2_min_luma_coding_block_size_minus3 + 3
@@ -369,9 +374,14 @@ dec_hevc_calc_sur_offset(struct mwv207_video_decoder *decoder,
    buf->tiled_pic_size = buff_size;
 
    if (!buf->res) {
-      mwv207_video_buffer_alloc_buffer(
-         decoder->base.context, buf, buf->tiled_pic_size, PIPE_USAGE_STAGING);
+      if (!mwv207_video_buffer_alloc_buffer(
+             decoder->base.context, buf, buf->tiled_pic_size,
+             PIPE_USAGE_STAGING)) {
+         MWV207_LOG(MWV207_LEVEL_WARNING,
+                    "hevc: staging res allocation failed, continuing\n");
+      }
    }
+   return true;
 }
 
 static void
@@ -724,28 +734,31 @@ dec_hevc_set_out_reg(struct mwv207_video_decoder *decoder,
       ? 8
       : 10;
    struct mwv207_video_buffer *buf = (struct mwv207_video_buffer *)target;
+   if (!buf || !buf->resources[0] ||
+       !mwv207_resource(buf->resources[0])->bo)
+      return;
    buf_res_y = mwv207_resource(buf->resources[0]); 
-   buf_res_uv = mwv207_resource(buf->resources[1]); 
+   buf_res_uv = buf->resources[1] ? mwv207_resource(buf->resources[1]) : NULL;
 
    reg_buf->set_addr_reg_hi(reg_buf,
                             JMDEC_DEC_OUT_YBASE_MSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             0,
                             MWV207_BO_ACC_FLAG_WRITE);
    reg_buf->set_addr_reg(reg_buf,
                          JMDEC_DEC_OUT_YBASE_LSB,
-                         buf->res->bo,
+                         buf_res_y->bo,
                          0,
                          MWV207_BO_ACC_FLAG_WRITE);
 
    reg_buf->set_addr_reg_hi(reg_buf,
                             JMDEC_DEC_OUT_CBASE_MSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.luma_size,
                             MWV207_BO_ACC_FLAG_WRITE);
    reg_buf->set_addr_reg(reg_buf,
                          JMDEC_DEC_OUT_CBASE_LSB,
-                         buf->res->bo,
+                         buf_res_y->bo,
                          buf->mwv207_offset_info.luma_size,
                          MWV207_BO_ACC_FLAG_WRITE);
 
@@ -753,12 +766,12 @@ dec_hevc_set_out_reg(struct mwv207_video_decoder *decoder,
 
    reg_buf->set_addr_reg_hi(reg_buf,
                             JMDEC_DIR_MV_BASE_MSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.dir_mv_offset,
                             MWV207_BO_ACC_FLAG_WRITE);
    reg_buf->set_addr_reg(reg_buf,
                          JMDEC_DIR_MV_BASE_LSB,
-                         buf->res->bo,
+                         buf_res_y->bo,
                          buf->mwv207_offset_info.dir_mv_offset,
                          MWV207_BO_ACC_FLAG_WRITE);
 
@@ -810,28 +823,28 @@ dec_hevc_set_out_reg(struct mwv207_video_decoder *decoder,
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                JMDEC_DEC_RSY_BASE_MSB,
-                               buf->res->bo,
+                               buf_res_y->bo,
                                0,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             JMDEC_DEC_RSY_BASE_LSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             0,
                             MWV207_BO_ACC_FLAG_WRITE);
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                JMDEC_DEC_RSC_BASE_MSB,
-                               buf->res->bo,
+                               buf_res_y->bo,
                                rw * rh,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             JMDEC_DEC_RSC_BASE_LSB,
-                            buf->res->bo,
+                            buf_res_y->bo,
                             rw * rh,
                             MWV207_BO_ACC_FLAG_WRITE);
    }
 
-   if (dec->dec_param.use_video_compressor) {
+   if (dec->dec_param.use_video_compressor && buf_res_y && buf_res_uv) {
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                JMDEC_DEC_OUT_TYBASE_MSB,
@@ -892,7 +905,7 @@ CompareDeltaPoc(const void *p1, const void *p2)
            - ((struct RefPicDeltaPoc *)p2)->delta_poc);
 }
 
-static void
+static bool
 dec_hevc_set_rpl_reg(struct mwv207_video_decoder *decoder,
                      struct mwv207_h265_picture_desc *pic_param,
                      struct pipe_video_buffer *target)
@@ -919,23 +932,32 @@ dec_hevc_set_rpl_reg(struct mwv207_video_decoder *decoder,
       struct mwv207_picture_h265 ref_surface = dec->ref_frames_h265[i];
       struct mwv207_video_buffer *buf =
          (struct mwv207_video_buffer *)ref_surface.picture;
+      struct mwv207_resource *buf_res_y = NULL;
+
+      if (buf && buf->resources[0])
+         buf_res_y = mwv207_resource(buf->resources[0]);
+      if (!buf_res_y || !buf_res_y->bo) {
+         MWV207_LOG(MWV207_LEVEL_WARNING,
+                    "hevc: missing ref buffer at slot %d, skip frame\n", i);
+         return false;
+      }
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                ref_ybase_msb[i],
-                               buf->res->bo,
+                               buf_res_y->bo,
                                0,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(
-         reg_buf, ref_ybase[i], buf->res->bo, 0, MWV207_BO_ACC_FLAG_WRITE);
+         reg_buf, ref_ybase[i], buf_res_y->bo, 0, MWV207_BO_ACC_FLAG_WRITE);
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                ref_cbase_msb[i],
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.luma_size,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             ref_cbase[i],
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.luma_size,
                             MWV207_BO_ACC_FLAG_WRITE);
 
@@ -943,12 +965,12 @@ dec_hevc_set_rpl_reg(struct mwv207_video_decoder *decoder,
 
       reg_buf->set_addr_reg_hi(reg_buf,
                                ref_dbase_msb[i],
-                               buf->res->bo,
+                               buf_res_y->bo,
                                buf->mwv207_offset_info.dir_mv_offset,
                                MWV207_BO_ACC_FLAG_WRITE);
       reg_buf->set_addr_reg(reg_buf,
                             ref_dbase[i],
-                            buf->res->bo,
+                            buf_res_y->bo,
                             buf->mwv207_offset_info.dir_mv_offset,
                             MWV207_BO_ACC_FLAG_WRITE);
    }
@@ -1045,6 +1067,8 @@ dec_hevc_set_rpl_reg(struct mwv207_video_decoder *decoder,
       reg_buf->set_reg(reg_buf, ref_pic_list0[i], list0[i]);
       reg_buf->set_reg(reg_buf, ref_pic_list1[i], list1[i]);
    }
+
+   return true;
 }
 
 static void
@@ -1104,8 +1128,9 @@ dec_hevc_check_and_alloc_asic_buffer(
    if (!dec->misc_buffer) {
       dec->misc_buffer = mwv207_video_buffer_create_2(
          decoder->base.context, misc_buffer_size, PIPE_USAGE_STAGING);
-      dec->misc_buf =
-         decoder->ws->bo_map(decoder->ws, dec->misc_buffer->res->bo);
+      if (dec->misc_buffer && dec->misc_buffer->res && dec->misc_buffer->res->bo)
+         dec->misc_buf =
+            decoder->ws->bo_map(decoder->ws, dec->misc_buffer->res->bo);
    }
 }
 
@@ -1250,7 +1275,12 @@ mwv207_dec_hevc_set_regs(struct mwv207_video_decoder *decoder,
    if (dec->dec_param.bit_depth > 8)
       dec->dec_param.use_p010_output = 1;
 
-   dec_hevc_calc_sur_offset(decoder, pic_param, target);
+   if (!dec_hevc_calc_sur_offset(decoder, pic_param, target)) {
+      reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+      decoder->frame_skipped = true;
+      reg_buf->bos_clear(reg_buf);
+      return;
+   }
    dec_hevc_set_pp_reg(decoder, pic_param, target);
    reg_buf->set_reg(reg_buf, JMDEC_DEC_MODE, DEC_MODE_HEVC);
 
@@ -1262,8 +1292,22 @@ mwv207_dec_hevc_set_regs(struct mwv207_video_decoder *decoder,
    reg_buf->set_reg(reg_buf, JMDEC_DEC_WRITESTAT_E, 0);
    dec_hevc_set_skip_length_reg(decoder, pic_param);
    dec_hevc_set_out_reg(decoder, pic_param, target);
-   dec_hevc_set_rpl_reg(decoder, pic_param, target);
+   if (!dec_hevc_set_rpl_reg(decoder, pic_param, target)) {
+      reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+      decoder->frame_skipped = true;
+      reg_buf->bos_clear(reg_buf);
+      return;
+   }
    dec_hevc_check_and_alloc_asic_buffer(decoder, pic_param, target);
+   if (!dec->misc_buffer || !dec->misc_buffer->res ||
+       !dec->misc_buffer->res->bo || !dec->misc_buf) {
+      MWV207_LOG(MWV207_LEVEL_ERROR,
+                 "hevc: misc buffer allocation failed, skip frame\n");
+      reg_buf->set_reg(reg_buf, JMDEC_DEC_E, 0);
+      decoder->frame_skipped = true;
+      reg_buf->bos_clear(reg_buf);
+      return;
+   }
 
    dec_hevc_set_misc_value_reg(decoder, pic_param, target);
    dec_hevc_set_stream_data_reg(decoder, pic_param, target);
