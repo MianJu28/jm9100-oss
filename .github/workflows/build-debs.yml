@@ -73,7 +73,8 @@ jobs:
             libxcb-shm0-dev libxcb-keysyms1-dev libxcb-randr0-dev libxrandr-dev \
             libxxf86vm-dev libxpresent-dev libxfixes-dev libxdamage-dev libxext-dev \
             libxshmfence-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev \
-            bindgen libglvnd-dev libva-dev libvdpau-dev libwayland-dev \
+            bindgen spirv-tools glslang-tools libclang-cpp17-dev libclang-rt-17-dev \
+            python3-ply libglvnd-dev libva-dev libvdpau-dev libwayland-dev \
             libwayland-egl-backend-dev wayland-protocols libexpat1-dev zlib1g-dev \
             libzstd-dev libelf-dev libxml2-dev
           sudo apt-get install -y --no-install-recommends libllvmspirvlib-17-dev || true
