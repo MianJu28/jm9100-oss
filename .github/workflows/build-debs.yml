@@ -37,7 +37,7 @@ on:
       - '.github/workflows/build-debs.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -162,6 +162,24 @@ jobs:
             done
           done
           sudo dpkg --dry-run -i debs/*.deb
+
+      - name: 诊断：失败日志推送到 ci-debug 分支（临时）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          BR="ci-debug-${{ matrix.arch }}"
+          TMP="$RUNNER_TEMP/debug-repo"
+          mkdir -p "$TMP"
+          cp "$RUNNER_TEMP/build.log" "$TMP/build.log" 2>/dev/null || echo "no build.log" > "$TMP/build.log"
+          cd "$TMP"
+          git init -q -b "$BR"
+          git config user.name ci-debug
+          git config user.email ci-debug@local
+          git add build.log
+          git commit -q -m "ci debug ${GITHUB_RUN_ID} ${GITHUB_JOB}"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BR"
 
       - uses: actions/upload-artifact@v4
         with:
