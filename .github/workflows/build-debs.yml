@@ -142,10 +142,18 @@ jobs:
           set -o pipefail
           (
             set -e
-            # make-payload.sh 需要一份旧载荷做差异对比，CI 用空壳满足参数
-            mkdir -p "$RUNNER_TEMP/payload-stub"
-            touch "$RUNNER_TEMP/payload-stub/MANIFEST.sha256"
-            echo 0 > "$RUNNER_TEMP/payload-stub/VERSION"
+            # make-payload.sh 需要一份旧载荷做差异对比（md5sum 逐文件读取），
+            # CI 用 11 个空占位文件 + 空 MANIFEST/VERSION 满足参数
+            STUB="$RUNNER_TEMP/payload-stub"
+            mkdir -p "$STUB"
+            touch "$STUB/MANIFEST.sha256" \
+                  "$STUB"/libEGL_mwv207.so.1.0.0 "$STUB"/libEGL_jm.so.0.0.0 \
+                  "$STUB"/libgbm_mwv207.so.1.0.0 "$STUB"/libglapi_mwv207.so.0.0.0 \
+                  "$STUB"/libGL_mwv207.so.1.2.0 "$STUB"/libGLESv2_mwv207.so.2.0.0 \
+                  "$STUB"/libGLESv1_CM_mwv207.so.1.1.0 "$STUB"/libmwv207_dri.so \
+                  "$STUB"/libmwv207_drv_video.so "$STUB"/libvdpau_mwv207.so.1.0.0 \
+                  "$STUB"/libmwv207OpenCL.so.1.0.0
+            echo 0 > "$STUB/VERSION"
             tools/make-payload.sh -v "$UMD_VER" \
               -b "$MESA/build-full" -g "$MESA/build-glvnd" \
               -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
