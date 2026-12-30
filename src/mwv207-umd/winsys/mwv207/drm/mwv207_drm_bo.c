@@ -419,35 +419,28 @@ mwv207_drm_bo_get_handle(struct mwv207_winsys *ws,
    return 0;
 }
 
-/* FIX(jm9100-oss): A BO that was exported via bo_get_handle() stays in
- * bo_export_table even after its last owner dropped it into pb_cache with
- * reference.count == 0.  The old bo_from_handle() hit path blindly did
- * p_atomic_inc(count) 0->1 while pb_cache still owned the entry, so cache
- * eviction could GEM_CLOSE/FREE the BO underneath the live EGLImage, whose
- * later pipe_resource_destroy() then hit pipe_reference_described's
- * assert(count != -1) and aborted Firefox on Douyin video teardown.
- * Detach a cached BO from pb_cache (under its mutex), wait for GPU idle, and
- * only then take the reference. */
+/* FIX(jm9100-oss): An exported BO stays in bo_export_table after its last
+ * owner drops it into pb_cache with reference.count == 0.  bo_from_handle()
+ * must atomically (a) take a reference and (b) detach the cache entry while
+ * holding bo_cache.mutex, otherwise pb_cache_reclaim_buffer() can call
+ * pipe_reference_init(&buf->reference, 1) and clobber our increment, leaving
+ * two owners with one reference -> UAF/SIGBUS/SIGABRT in
+ * pipe_reference_described() when Firefox destroys the EGLImage.
+ *
+ * Global lock order is bo_cache.mutex -> bo_export_table_lock (as in
+ * pb_cache_add_buffer() -> destroy_buffer()), so lock both in that order. */
 static bool
-mwv207_bo_detach_cache(struct mwv207_winsys *ws, struct mwv207_bo *bo)
+mwv207_bo_detach_cache_locked(struct mwv207_winsys *ws, struct mwv207_bo *bo)
 {
    struct pb_cache_entry *entry = &bo->u.real.cache_entry;
-   bool detached = false;
 
-   simple_mtx_lock(&ws->bo_cache.mutex);
    if (list_is_linked(&entry->head)) {
       list_del(&entry->head);
       --ws->bo_cache.num_buffers;
       ws->bo_cache.cache_size -= bo->base.base.size;
-      detached = true;
+      return true;
    }
-   simple_mtx_unlock(&ws->bo_cache.mutex);
-
-   if (detached && !mwv207_drm_bo_wait(bo->ws, bo, OS_TIMEOUT_INFINITE)) {
-      fprintf(stderr, "mwv207: bo_from_handle cache detach wait failed\n");
-      return false;
-   }
-   return true;
+   return false;
 }
 
 static struct mwv207_bo *
@@ -458,7 +451,10 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
    int err;
    uint32_t handle = 0;
    struct mwv207_bo *bo = NULL;
+   bool detached = false;
 
+   /* bo_cache.mutex first: matches pb_cache_add_buffer's lock order. */
+   simple_mtx_lock(&ws->bo_cache.mutex);
    simple_mtx_lock(&ws->bo_export_table_lock);
 
    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
@@ -466,8 +462,9 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
       struct drm_gem_open args;
 
       bo = util_hash_table_get(ws->bo_name_table, &name);
-      if(bo) {
+      if (bo) {
          p_atomic_inc(&bo->base.base.reference.count);
+         detached = mwv207_bo_detach_cache_locked(ws, bo);
          goto unlock_detach;
       }
 
@@ -478,27 +475,30 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
       }
 
       handle = args.handle;
-   } else if (whandle->type == WINSYS_HANDLE_TYPE_FD){
+   } else if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
       int fd = whandle->handle;
       err = drmPrimeFDToHandle(ws->fd, fd, &handle);
-      if(err < 0) {
+      if (err < 0) {
          printf("%s ret : %d\n", __FUNCTION__, err);
          goto unlock;
       }
    }
 
    bo = util_hash_table_get(ws->bo_export_table, &handle);
-   if(bo) {
+   if (bo) {
+      int count = p_atomic_read(&bo->base.base.reference.count);
+      if (count <= 0 && !list_is_linked(&bo->u.real.cache_entry.head)) {
+         fprintf(stderr, "mwv207: bo_from_handle stale exported BO %u (count=%d)\n",
+                 bo->handle, count);
+         bo = NULL;
+         goto unlock;
+      }
       p_atomic_inc(&bo->base.base.reference.count);
+      detached = mwv207_bo_detach_cache_locked(ws, bo);
       goto unlock_detach;
    }
 
    bo = CALLOC_STRUCT(mwv207_bo);
-   /* FIX(jm9100-oss): W6 —— CALLOC 之后必须判空再解引用。
-    * 原代码直接 pb_cache_init_entry(&bo->u.real.cache_entry, ...)，
-    * 分配失败时立刻写空指针；而本函数（外部 handle 导入路径）的其它
-    * 出错分支都是 goto unlock 返回 bo（此时 bo 为 NULL），调用方已有
-    * NULL 处理，所以这里同样走 unlock 即可。 */
    if (!bo)
       goto unlock;
    pb_cache_init_entry(&ws->bo_cache, &bo->u.real.cache_entry, &bo->base.base, 0);
@@ -523,14 +523,16 @@ mwv207_drm_bo_from_handle(struct mwv207_winsys *ws,
 
 unlock:
    simple_mtx_unlock(&ws->bo_export_table_lock);
+   simple_mtx_unlock(&ws->bo_cache.mutex);
    goto out;
 
 unlock_detach:
-   /* Drop bo_export_table_lock BEFORE taking bo_cache.mutex: pb_cache_add_buffer
-    * holds bo_cache.mutex while calling destroy_buffer(), which takes
-    * bo_export_table_lock.  Taking them in the opposite order deadlocks. */
    simple_mtx_unlock(&ws->bo_export_table_lock);
-   if (!mwv207_bo_detach_cache(ws, bo)) {
+   simple_mtx_unlock(&ws->bo_cache.mutex);
+   /* Wait for GPU idle outside the locks; only needed when the BO was
+    * actually owned by pb_cache (reference.count had reached 0). */
+   if (detached && !mwv207_drm_bo_wait(bo->ws, bo, OS_TIMEOUT_INFINITE)) {
+      fprintf(stderr, "mwv207: bo_from_handle cache detach wait failed\n");
       p_atomic_dec(&bo->base.base.reference.count);
       bo = NULL;
    }
