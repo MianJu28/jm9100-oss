@@ -1,0 +1,150 @@
+# 独立 deb 打包 —— arm64 / x64 双架构
+#
+# 环境与目标机（Deepin 25 aarch64 + Linux 6.6 HWE + Mesa 24.1.2 + LLVM 17）对齐：
+#   * 上游 Mesa 24.1.2 + patches/mesa/mwv207-integration.patch（把目标机 Mesa 宿主树
+#     对上游的差异、含 mwv207 构建接线完整打回来）
+#   * src/mwv207-umd/{drivers,winsys}/mwv207 软链进 Mesa 树（同 tools/mesa-host.sh）
+#   * tools/mesa-args*.txt = 目标机实测 meson 参数
+#   * LLVM 17 / clang-17 / libclc-17（Rusticl OpenCL 所需）
+#
+# 产物（Artifacts）：
+#   mwv207-debs-arm64: mwv207-oss-dkms_<KMD>_all.deb + mwv207-oss-umd_<UMD>_arm64.deb
+#   mwv207-debs-x64:   mwv207-oss-dkms_<KMD>_all.deb + mwv207-oss-umd_<UMD>_amd64.deb
+# 目标机只需 sudo dpkg -i 两个 deb && sudo reboot（DKMS 源码为架构无关，两个架构通用）。
+name: build-debs
+
+on:
+  workflow_dispatch:
+    inputs:
+      kmd_ver:
+        description: 'KMD DKMS 版本号'
+        required: false
+        default: '1.0.9'
+      umd_ver:
+        description: 'UMD payload 序号'
+        required: false
+        default: '74'
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'src/mwv207-umd/**'
+      - 'src/kernel-6.6/**'
+      - 'tools/make-debs.sh'
+      - 'tools/make-payload.sh'
+      - 'tools/mesa-args*.txt'
+      - 'patches/mesa/**'
+      - '.github/workflows/build-debs.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: deb (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: x64
+            runner: ubuntu-24.04
+    env:
+      MESA_REF: mesa-24.1.2
+      KMD_VER: ${{ inputs.kmd_ver || '1.0.9' }}
+      UMD_VER: ${{ inputs.umd_ver || '74' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装与目标机对齐的构建依赖
+        run: |
+          set -e
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config git ca-certificates \
+            python3 python3-mako flex bison patchelf dkms rsync \
+            llvm-17-dev clang-17 libclang-17-dev libclang-common-17-dev libclc-17-dev \
+            libdrm-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev \
+            libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-glx0-dev \
+            libxcb-shm0-dev libxfixes-dev libxdamage-dev libxext-dev libxshmfence-dev \
+            libglvnd-dev libva-dev libvdpau-dev libwayland-dev libwayland-egl-backend-dev \
+            wayland-protocols libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libxml2-dev
+          sudo apt-get install -y --no-install-recommends libllvmspirvlib-17-dev || true
+          # 仅用于 KMD 编译冒烟；云 runner 内核头文件未必可用，缺失不阻断
+          sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)" || true
+          echo "/usr/lib/llvm-17/bin" >> "$GITHUB_PATH"
+          llvm-config-17 --version
+          meson --version
+          patchelf --version
+
+      - name: 拉取 Mesa 24.1.2 并应用 mwv207 集成补丁
+        run: |
+          set -e
+          MESA="$RUNNER_TEMP/mesa-24.1.2"
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "$MESA"
+          git -C "$MESA" apply --whitespace=nowarn \
+            "$GITHUB_WORKSPACE/patches/mesa/mwv207-integration.patch"
+          ln -sfn "$GITHUB_WORKSPACE/src/mwv207-umd/drivers/mwv207" \
+                  "$MESA/src/gallium/drivers/mwv207"
+          ln -sfn "$GITHUB_WORKSPACE/src/mwv207-umd/winsys/mwv207" \
+                  "$MESA/src/gallium/winsys/mwv207"
+          grep -rl 'FIX(jm9100-oss)' "$MESA/src/gallium/drivers/mwv207" >/dev/null
+          git -C "$MESA" log -1 --oneline
+          echo "MESA=$MESA" >> "$GITHUB_ENV"
+
+      - name: 编译 Mesa + mwv207 UMD（全功能 / glvnd 两棵树）
+        run: |
+          set -e
+          meson setup "$MESA/build-full" "$MESA" $(cat tools/mesa-args.txt)
+          meson setup "$MESA/build-glvnd" "$MESA" $(cat tools/mesa-args-glvnd.txt)
+          # ninja 1.12 对 git_sha1.h 自定义命令只跑一遍会漏编，必须跑两遍
+          ninja -C "$MESA/build-full"
+          ninja -C "$MESA/build-full"
+          ninja -C "$MESA/build-glvnd"
+          ninja -C "$MESA/build-glvnd"
+          ls -lh "$MESA/build-full/src/gallium/targets/dri/libmwv207_dri.so" \
+                 "$MESA/build-glvnd/src/egl/libEGL_jm.so.0.0.0"
+
+      - name: KMD 编译冒烟（仅验证源码可跨架构编译，不安装）
+        continue-on-error: true
+        run: |
+          make -C "/lib/modules/$(uname -r)/build" M="$GITHUB_WORKSPACE/src/kernel-6.6" \
+               CONFIG_DRM_MWV207=m modules
+
+      - name: 组装 payload 与 deb
+        run: |
+          set -e
+          # make-payload.sh 需要一份旧载荷做差异对比，CI 用空壳满足参数
+          mkdir -p "$RUNNER_TEMP/payload-stub"
+          touch "$RUNNER_TEMP/payload-stub/MANIFEST.sha256"
+          echo 0 > "$RUNNER_TEMP/payload-stub/VERSION"
+          tools/make-payload.sh -v "$UMD_VER" \
+            -b "$MESA/build-full" -g "$MESA/build-glvnd" \
+            -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
+          tools/make-debs.sh -k "$KMD_VER" -u "$UMD_VER" -o debs
+
+      - name: 校验 deb 产物
+        run: |
+          set -e
+          for f in debs/*.deb; do
+            echo "=== $f ==="
+            dpkg-deb -I "$f" | grep -E '^(Package|Version|Architecture):'
+            d="$RUNNER_TEMP/deb-check/$(basename "$f" .deb)"
+            mkdir -p "$d"
+            dpkg-deb -e "$f" "$d/DEBIAN"
+            for s in postinst prerm; do
+              [ -f "$d/DEBIAN/$s" ] && sh -n "$d/DEBIAN/$s"
+            done
+          done
+          sudo dpkg --dry-run -i debs/*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mwv207-debs-${{ matrix.arch }}
+          path: debs/*.deb
+          if-no-files-found: error
+          retention-days: 30
