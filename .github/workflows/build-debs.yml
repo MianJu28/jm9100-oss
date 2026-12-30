@@ -101,14 +101,32 @@ jobs:
 
       - name: 编译 Mesa + mwv207 UMD（全功能 / glvnd 两棵树）
         run: |
-          set -e
-          meson setup "$MESA/build-full" "$MESA" $(cat tools/mesa-args.txt)
-          meson setup "$MESA/build-glvnd" "$MESA" $(cat tools/mesa-args-glvnd.txt)
-          # ninja 1.12 对 git_sha1.h 自定义命令只跑一遍会漏编，必须跑两遍
-          ninja -C "$MESA/build-full"
-          ninja -C "$MESA/build-full"
-          ninja -C "$MESA/build-glvnd"
-          ninja -C "$MESA/build-glvnd"
+          set -o pipefail
+          if ! (
+            set -e
+            echo "=== STEP meson setup full ==="
+            meson setup "$MESA/build-full" "$MESA" $(cat tools/mesa-args.txt)
+            echo "=== STEP meson setup glvnd ==="
+            meson setup "$MESA/build-glvnd" "$MESA" $(cat tools/mesa-args-glvnd.txt)
+            # ninja 1.12 对 git_sha1.h 自定义命令只跑一遍会漏编，必须跑两遍
+            echo "=== STEP ninja full pass1 ==="
+            ninja -C "$MESA/build-full"
+            echo "=== STEP ninja full pass2 ==="
+            ninja -C "$MESA/build-full"
+            echo "=== STEP ninja glvnd pass1 ==="
+            ninja -C "$MESA/build-glvnd"
+            echo "=== STEP ninja glvnd pass2 ==="
+            ninja -C "$MESA/build-glvnd"
+            echo "=== STEP DONE ==="
+          ) 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "::error::BUILD FAILED — diagnostics follow"
+            tail -n 150 "$RUNNER_TEMP/build.log" \
+              | grep -E '(ERROR|FAILED|error:|not found|meson.build:|ninja:|Dependency|Run-time|Program|=== STEP)' \
+              | tail -n 10 | while IFS= read -r l; do echo "::error::${l:0:380}"; done
+            tail -n 12 "$RUNNER_TEMP/build.log" \
+              | while IFS= read -r l; do echo "::error::TAIL ${l:0:380}"; done
+            exit 1
+          fi
           ls -lh "$MESA/build-full/src/gallium/targets/dri/libmwv207_dri.so" \
                  "$MESA/build-glvnd/src/egl/libEGL_jm.so.0.0.0"
 
