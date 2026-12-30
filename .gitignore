@@ -40,3 +40,6 @@ tests/overlay-probe/overlay-probe
 
 # UMD 独立构建 SDK（tools/umd-sdk.sh pack 的产出，含预编译 Mesa 静态库）
 /umd-sdk/
+
+# 打包产物（dpkg-deb 生成的 .deb）
+debs/
