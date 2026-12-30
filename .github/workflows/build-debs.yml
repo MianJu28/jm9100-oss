@@ -37,7 +37,7 @@ on:
       - '.github/workflows/build-debs.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -102,32 +102,14 @@ jobs:
 
       - name: 编译 Mesa + mwv207 UMD（全功能 / glvnd 两棵树）
         run: |
-          set -o pipefail
-          if ! (
-            set -e
-            echo "=== STEP meson setup full ==="
-            meson setup "$MESA/build-full" "$MESA" $(cat tools/mesa-args.txt)
-            echo "=== STEP meson setup glvnd ==="
-            meson setup "$MESA/build-glvnd" "$MESA" $(cat tools/mesa-args-glvnd.txt)
-            # ninja 1.12 对 git_sha1.h 自定义命令只跑一遍会漏编，必须跑两遍
-            echo "=== STEP ninja full pass1 ==="
-            ninja -C "$MESA/build-full"
-            echo "=== STEP ninja full pass2 ==="
-            ninja -C "$MESA/build-full"
-            echo "=== STEP ninja glvnd pass1 ==="
-            ninja -C "$MESA/build-glvnd"
-            echo "=== STEP ninja glvnd pass2 ==="
-            ninja -C "$MESA/build-glvnd"
-            echo "=== STEP DONE ==="
-          ) 2>&1 | tee "$RUNNER_TEMP/build.log"; then
-            echo "::error::BUILD FAILED — diagnostics follow"
-            tail -n 150 "$RUNNER_TEMP/build.log" \
-              | grep -E '(ERROR|FAILED|error:|not found|meson.build:|ninja:|Dependency|Run-time|Program|=== STEP)' \
-              | tail -n 10 | while IFS= read -r l; do echo "::error::${l:0:380}"; done
-            tail -n 12 "$RUNNER_TEMP/build.log" \
-              | while IFS= read -r l; do echo "::error::TAIL ${l:0:380}"; done
-            exit 1
-          fi
+          set -e
+          meson setup "$MESA/build-full" "$MESA" $(cat tools/mesa-args.txt)
+          meson setup "$MESA/build-glvnd" "$MESA" $(cat tools/mesa-args-glvnd.txt)
+          # ninja 1.12 对 git_sha1.h 自定义命令只跑一遍会漏编，必须跑两遍
+          ninja -C "$MESA/build-full"
+          ninja -C "$MESA/build-full"
+          ninja -C "$MESA/build-glvnd"
+          ninja -C "$MESA/build-glvnd"
           ls -lh "$MESA/build-full/src/gallium/targets/dri/libmwv207_dri.so" \
                  "$MESA/build-glvnd/src/egl/libEGL_jm.so.0.0.0"
 
@@ -139,26 +121,23 @@ jobs:
 
       - name: 组装 payload 与 deb
         run: |
-          set -o pipefail
-          (
-            set -e
-            # make-payload.sh 需要一份旧载荷做差异对比（md5sum 逐文件读取），
-            # CI 用 11 个空占位文件 + 空 MANIFEST/VERSION 满足参数
-            STUB="$RUNNER_TEMP/payload-stub"
-            mkdir -p "$STUB"
-            touch "$STUB/MANIFEST.sha256" \
-                  "$STUB"/libEGL_mwv207.so.1.0.0 "$STUB"/libEGL_jm.so.0.0.0 \
-                  "$STUB"/libgbm_mwv207.so.1.0.0 "$STUB"/libglapi_mwv207.so.0.0.0 \
-                  "$STUB"/libGL_mwv207.so.1.2.0 "$STUB"/libGLESv2_mwv207.so.2.0.0 \
-                  "$STUB"/libGLESv1_CM_mwv207.so.1.1.0 "$STUB"/libmwv207_dri.so \
-                  "$STUB"/libmwv207_drv_video.so "$STUB"/libvdpau_mwv207.so.1.0.0 \
-                  "$STUB"/libmwv207OpenCL.so.1.0.0
-            echo 0 > "$STUB/VERSION"
-            tools/make-payload.sh -v "$UMD_VER" \
-              -b "$MESA/build-full" -g "$MESA/build-glvnd" \
-              -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
-            tools/make-debs.sh -k "$KMD_VER" -u "$UMD_VER" -o debs
-          ) 2>&1 | tee "$RUNNER_TEMP/payload.log"
+          set -e
+          # make-payload.sh 需要一份旧载荷做差异对比（md5sum 逐文件读取），
+          # CI 用 11 个空占位文件 + 空 MANIFEST/VERSION 满足参数
+          STUB="$RUNNER_TEMP/payload-stub"
+          mkdir -p "$STUB"
+          touch "$STUB/MANIFEST.sha256" \
+                "$STUB"/libEGL_mwv207.so.1.0.0 "$STUB"/libEGL_jm.so.0.0.0 \
+                "$STUB"/libgbm_mwv207.so.1.0.0 "$STUB"/libglapi_mwv207.so.0.0.0 \
+                "$STUB"/libGL_mwv207.so.1.2.0 "$STUB"/libGLESv2_mwv207.so.2.0.0 \
+                "$STUB"/libGLESv1_CM_mwv207.so.1.1.0 "$STUB"/libmwv207_dri.so \
+                "$STUB"/libmwv207_drv_video.so "$STUB"/libvdpau_mwv207.so.1.0.0 \
+                "$STUB"/libmwv207OpenCL.so.1.0.0
+          echo 0 > "$STUB/VERSION"
+          tools/make-payload.sh -v "$UMD_VER" \
+            -b "$MESA/build-full" -g "$MESA/build-glvnd" \
+            -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
+          tools/make-debs.sh -k "$KMD_VER" -u "$UMD_VER" -o debs
 
       - name: 校验 deb 产物
         run: |
@@ -174,25 +153,6 @@ jobs:
             done
           done
           sudo dpkg --dry-run -i debs/*.deb
-
-      - name: 诊断：失败日志推送到 ci-debug 分支（临时）
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          BR="ci-debug-${{ matrix.arch }}"
-          TMP="$RUNNER_TEMP/debug-repo"
-          mkdir -p "$TMP"
-          cp "$RUNNER_TEMP/build.log" "$TMP/build.log" 2>/dev/null || echo "no build.log" > "$TMP/build.log"
-          cp "$RUNNER_TEMP/payload.log" "$TMP/payload.log" 2>/dev/null || echo "no payload.log" > "$TMP/payload.log"
-          cd "$TMP"
-          git init -q -b "$BR"
-          git config user.name ci-debug
-          git config user.email ci-debug@local
-          git add build.log payload.log
-          git commit -q -m "ci debug ${GITHUB_RUN_ID} ${GITHUB_JOB}"
-          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BR"
 
       - uses: actions/upload-artifact@v4
         with:
