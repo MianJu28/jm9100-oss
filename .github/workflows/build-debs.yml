@@ -70,9 +70,12 @@ jobs:
             llvm-17-dev clang-17 libclang-17-dev libclang-common-17-dev libclc-17-dev \
             libdrm-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev \
             libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-glx0-dev \
-            libxcb-shm0-dev libxfixes-dev libxdamage-dev libxext-dev libxshmfence-dev \
-            libglvnd-dev libva-dev libvdpau-dev libwayland-dev libwayland-egl-backend-dev \
-            wayland-protocols libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libxml2-dev
+            libxcb-shm0-dev libxcb-keysyms1-dev libxcb-randr0-dev libxrandr-dev \
+            libxxf86vm-dev libxpresent-dev libxfixes-dev libxdamage-dev libxext-dev \
+            libxshmfence-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev \
+            bindgen libglvnd-dev libva-dev libvdpau-dev libwayland-dev \
+            libwayland-egl-backend-dev wayland-protocols libexpat1-dev zlib1g-dev \
+            libzstd-dev libelf-dev libxml2-dev
           sudo apt-get install -y --no-install-recommends libllvmspirvlib-17-dev || true
           # 仅用于 KMD 编译冒烟；云 runner 内核头文件未必可用，缺失不阻断
           sudo apt-get install -y --no-install-recommends "linux-headers-$(uname -r)" || true
