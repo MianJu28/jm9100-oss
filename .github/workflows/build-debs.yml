@@ -132,7 +132,7 @@ jobs:
           set -e
           for f in debs/*.deb; do
             echo "=== $f ==="
-            dpkg-deb -I "$f" | grep -E '^(Package|Version|Architecture):'
+            dpkg-deb -f "$f" Package Version Architecture
             d="$RUNNER_TEMP/deb-check/$(basename "$f" .deb)"
             mkdir -p "$d"
             dpkg-deb -e "$f" "$d/DEBIAN"
