@@ -139,15 +139,18 @@ jobs:
 
       - name: 组装 payload 与 deb
         run: |
-          set -e
-          # make-payload.sh 需要一份旧载荷做差异对比，CI 用空壳满足参数
-          mkdir -p "$RUNNER_TEMP/payload-stub"
-          touch "$RUNNER_TEMP/payload-stub/MANIFEST.sha256"
-          echo 0 > "$RUNNER_TEMP/payload-stub/VERSION"
-          tools/make-payload.sh -v "$UMD_VER" \
-            -b "$MESA/build-full" -g "$MESA/build-glvnd" \
-            -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
-          tools/make-debs.sh -k "$KMD_VER" -u "$UMD_VER" -o debs
+          set -o pipefail
+          (
+            set -e
+            # make-payload.sh 需要一份旧载荷做差异对比，CI 用空壳满足参数
+            mkdir -p "$RUNNER_TEMP/payload-stub"
+            touch "$RUNNER_TEMP/payload-stub/MANIFEST.sha256"
+            echo 0 > "$RUNNER_TEMP/payload-stub/VERSION"
+            tools/make-payload.sh -v "$UMD_VER" \
+              -b "$MESA/build-full" -g "$MESA/build-glvnd" \
+              -f "$RUNNER_TEMP/payload-stub" -o "payload-$UMD_VER"
+            tools/make-debs.sh -k "$KMD_VER" -u "$UMD_VER" -o debs
+          ) 2>&1 | tee "$RUNNER_TEMP/payload.log"
 
       - name: 校验 deb 产物
         run: |
@@ -174,11 +177,12 @@ jobs:
           TMP="$RUNNER_TEMP/debug-repo"
           mkdir -p "$TMP"
           cp "$RUNNER_TEMP/build.log" "$TMP/build.log" 2>/dev/null || echo "no build.log" > "$TMP/build.log"
+          cp "$RUNNER_TEMP/payload.log" "$TMP/payload.log" 2>/dev/null || echo "no payload.log" > "$TMP/payload.log"
           cd "$TMP"
           git init -q -b "$BR"
           git config user.name ci-debug
           git config user.email ci-debug@local
-          git add build.log
+          git add build.log payload.log
           git commit -q -m "ci debug ${GITHUB_RUN_ID} ${GITHUB_JOB}"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BR"
 
